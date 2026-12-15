@@ -173,12 +173,28 @@ include 'includes/admin_nav.php';
                                     <?php echo date('d M Y, h:i A', strtotime($lead['created_at'])); ?>
                                 </td>
                                 <td style="padding: 12px 16px;">
-                                    <div style="font-weight: 700; color: var(--foreground); margin-bottom: 2px;">
+                                    <div style="font-weight: 700; color: var(--foreground); margin-bottom: 3px;">
                                         <?php echo htmlspecialchars($lead['name']); ?>
                                     </div>
-                                    <a href="tel:<?php echo htmlspecialchars($lead['phone']); ?>" style="color: var(--primary); text-decoration: none; font-size: 0.84rem; display: inline-flex; align-items: center; gap: 4px;">
-                                        <i class="fas fa-phone" style="font-size: 0.72rem;"></i> <?php echo htmlspecialchars($lead['phone']); ?>
-                                    </a>
+                                    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                                        <a href="tel:<?php echo htmlspecialchars($lead['phone']); ?>" style="color: var(--primary); text-decoration: none; font-size: 0.84rem; display: inline-flex; align-items: center; gap: 4px;" title="Call">
+                                            <i class="fas fa-phone" style="font-size: 0.72rem;"></i>
+                                            <span>
+                                                <?php if (!empty($lead['country_code']) && strpos($lead['phone'], '+') === false): ?>
+                                                    <span style="font-weight: 600; color: var(--secondary);"><?php echo htmlspecialchars($lead['country_code']); ?></span>
+                                                <?php endif; ?>
+                                                <?php echo htmlspecialchars($lead['phone']); ?>
+                                            </span>
+                                        </a>
+                                        <?php
+                                        $cleanWaDigits = preg_replace('/[^\d]/', '', $lead['phone']);
+                                        if (strlen($cleanWaDigits) >= 9):
+                                        ?>
+                                            <a href="https://wa.me/<?php echo $cleanWaDigits; ?>" target="_blank" rel="noopener noreferrer" style="color: #10b981; text-decoration: none; font-size: 0.82rem; display: inline-flex; align-items: center; gap: 3px; background: #ecfdf5; padding: 2px 7px; border-radius: 4px; border: 1px solid #a7f3d0;" title="Chat on WhatsApp">
+                                                <i class="fab fa-whatsapp"></i> WhatsApp
+                                            </a>
+                                        <?php endif; ?>
+                                    </div>
                                 </td>
                                 <td style="padding: 12px 16px;">
                                     <div style="font-weight: 600; color: var(--foreground); margin-bottom: 2px;">

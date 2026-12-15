@@ -18,6 +18,10 @@ if (!defined('PEPP_UPDATES_BANNER_DIR')) {
     define('PEPP_UPDATES_BANNER_DIR', dirname(__DIR__) . '/uploads/updates/banners');
 }
 
+if (!defined('PEPP_UPDATES_DOCUMENTS_DIR')) {
+    define('PEPP_UPDATES_DOCUMENTS_DIR', dirname(__DIR__) . '/uploads/updates/documents');
+}
+
 /**
  * Checks if PEPP Updates tables exist (graceful fallback/testing).
  */
@@ -611,17 +615,59 @@ function pepp_updates_upload_banner(array $file, ?string $oldDbPath = null): arr
     }
 
     if ($uploaded) {
-        // Clean up previous banner file if replacing and safe
-        if ($oldDbPath && strpos($oldDbPath, 'uploads/updates/banners/') === 0) {
-            $oldFullPath = dirname(__DIR__) . '/' . $oldDbPath;
-            if (file_exists($oldFullPath) && is_file($oldFullPath)) {
-                @unlink($oldFullPath);
-            }
-        }
-        return ['success' => true, 'path' => $dbPath];
+        // NOTE: Deletion of any replaced banner is intentionally deferred until database transaction succeeds.
+        return ['success' => true, 'path' => $dbPath, 'full_path' => $targetPath];
     }
 
     return ['success' => false, 'error' => 'Failed to save banner image to destination.'];
+}
+
+/**
+ * Safely removes a stored banner image from the filesystem.
+ * Strictly restricted to files inside the approved banner directory (PEPP_UPDATES_BANNER_DIR).
+ * Rejects path traversal, subdirectories, and non-banner files.
+ */
+function pepp_updates_remove_banner_file(?string $oldDbPath): bool {
+    if (!$oldDbPath) {
+        return false;
+    }
+
+    // Reject path traversal characters or null bytes immediately
+    if (strpos($oldDbPath, '..') !== false || strpos($oldDbPath, "\0") !== false) {
+        return false;
+    }
+
+    // Normalize directory separators
+    $normalized = str_replace('\\', '/', $oldDbPath);
+    if (strpos($normalized, 'uploads/updates/banners/') !== 0) {
+        return false;
+    }
+
+    $bannerDir = PEPP_UPDATES_BANNER_DIR;
+    $filename = basename($normalized);
+    // Filename must be non-empty and must not contain directory navigation
+    if ($filename === '' || $filename === '.' || $filename === '..') {
+        return false;
+    }
+
+    $targetFile = $bannerDir . '/' . $filename;
+    if (!file_exists($targetFile) || !is_file($targetFile)) {
+        return false;
+    }
+
+    $realBannerDir = realpath($bannerDir);
+    $realTargetFile = realpath($targetFile);
+    if (!$realBannerDir || !$realTargetFile) {
+        return false;
+    }
+
+    // Ensure target file is strictly contained within the approved banner directory
+    $prefix = rtrim($realBannerDir, '/\\') . DIRECTORY_SEPARATOR;
+    if (strpos($realTargetFile, $prefix) !== 0) {
+        return false;
+    }
+
+    return @unlink($realTargetFile);
 }
 
 /**
@@ -748,7 +794,14 @@ function pepp_updates_get_ads(PDO $pdo, array $filters = []): array {
 
         $stmt = $pdo->prepare($sql);
         $stmt->execute($params);
-        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+        $ads = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($ads as &$ad) {
+            $ad['button_bg_color'] = !empty($ad['button_bg_color']) ? $ad['button_bg_color'] : '#6D28D9';
+            $ad['button_text_color'] = !empty($ad['button_text_color']) ? $ad['button_text_color'] : '#FFFFFF';
+            $ad['button_effect'] = !empty($ad['button_effect']) ? $ad['button_effect'] : 'solid';
+        }
+        unset($ad);
+        return $ads;
     } catch (Throwable $e) {
         error_log('pepp_updates_get_ads error: ' . $e->getMessage());
         return [];
@@ -777,6 +830,10 @@ function pepp_updates_get_ad(PDO $pdo, int $adId): ?array {
         if (!$ad) {
             return null;
         }
+
+        $ad['button_bg_color'] = !empty($ad['button_bg_color']) ? $ad['button_bg_color'] : '#6D28D9';
+        $ad['button_text_color'] = !empty($ad['button_text_color']) ? $ad['button_text_color'] : '#FFFFFF';
+        $ad['button_effect'] = !empty($ad['button_effect']) ? $ad['button_effect'] : 'solid';
 
         // Linked posts
         $stmtPosts = $pdo->prepare("SELECT post_id FROM updates_ad_posts WHERE ad_id = ?");
@@ -821,12 +878,46 @@ function pepp_updates_save_ad(PDO $pdo, array $adData, array $postIds = [], arra
         $slugCandidate = $title;
     }
 
+    // Handle banner removal request (defer deletion until after transaction commit)
+    $bannerFileToCleanup = null;
+    if (!empty($adData['remove_banner'])) {
+        if ($imageUrl && strpos($imageUrl, 'uploads/updates/banners/') === 0) {
+            $bannerFileToCleanup = $imageUrl;
+        }
+        $imageUrl = '';
+    }
+
+    // Validate button styling values
+    $buttonBgColor = trim((string)($adData['button_bg_color'] ?? '#6D28D9'));
+    if (!preg_match('/^#[0-9a-fA-F]{3,8}$/', $buttonBgColor)) {
+        $buttonBgColor = '#6D28D9';
+    } else {
+        $buttonBgColor = strtoupper($buttonBgColor);
+        if (strlen($buttonBgColor) === 4) {
+            $buttonBgColor = '#' . $buttonBgColor[1] . $buttonBgColor[1] . $buttonBgColor[2] . $buttonBgColor[2] . $buttonBgColor[3] . $buttonBgColor[3];
+        }
+    }
+
+    $buttonTextColor = trim((string)($adData['button_text_color'] ?? '#FFFFFF'));
+    if (!preg_match('/^#[0-9a-fA-F]{3,8}$/', $buttonTextColor)) {
+        $buttonTextColor = '#FFFFFF';
+    } else {
+        $buttonTextColor = strtoupper($buttonTextColor);
+        if (strlen($buttonTextColor) === 4) {
+            $buttonTextColor = '#' . $buttonTextColor[1] . $buttonTextColor[1] . $buttonTextColor[2] . $buttonTextColor[2] . $buttonTextColor[3] . $buttonTextColor[3];
+        }
+    }
+
+    $buttonEffectRaw = trim((string)($adData['button_effect'] ?? 'solid'));
+    $buttonEffect = in_array($buttonEffectRaw, ['solid', 'glassmorphism'], true) ? $buttonEffectRaw : 'solid';
+
     if ($title === '') {
         return ['success' => false, 'error' => 'Ad title is required.'];
     }
 
     $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
     $nowSql = ($driver === 'sqlite') ? "datetime('now')" : "NOW()";
+    $hasBtnCols = pepp_updates_column_exists($pdo, 'updates_ads', 'button_bg_color');
 
     $pdo->beginTransaction();
     try {
@@ -834,50 +925,104 @@ function pepp_updates_save_ad(PDO $pdo, array $adData, array $postIds = [], arra
 
         if ($id) {
             // Update
-            $stmt = $pdo->prepare("
-                UPDATE updates_ads SET
-                    title = ?,
-                    slug = ?,
-                    headline = ?,
-                    subheadline = ?,
-                    image_url = ?,
-                    button_text = ?,
-                    target_all_posts = ?,
-                    popup_delay_seconds = ?,
-                    auto_convert_crm = ?,
-                    target_course_id = ?,
-                    status = ?,
-                    display_order = ?,
-                    updated_by = ?,
-                    updated_at = {$nowSql}
-                WHERE id = ?
-            ");
-            $stmt->execute([
-                $title, $slug, $headline, $subheadline, $imageUrl, $buttonText,
-                $targetAllPosts, $popupDelaySeconds, $autoConvertCrm, $targetCourseId,
-                $status, $displayOrder, $adminUser, $id
-            ]);
+            if ($hasBtnCols) {
+                $stmt = $pdo->prepare("
+                    UPDATE updates_ads SET
+                        title = ?,
+                        slug = ?,
+                        headline = ?,
+                        subheadline = ?,
+                        image_url = ?,
+                        button_text = ?,
+                        button_bg_color = ?,
+                        button_text_color = ?,
+                        button_effect = ?,
+                        target_all_posts = ?,
+                        popup_delay_seconds = ?,
+                        auto_convert_crm = ?,
+                        target_course_id = ?,
+                        status = ?,
+                        display_order = ?,
+                        updated_by = ?,
+                        updated_at = {$nowSql}
+                    WHERE id = ?
+                ");
+                $stmt->execute([
+                    $title, $slug, $headline, $subheadline, $imageUrl, $buttonText,
+                    $buttonBgColor, $buttonTextColor, $buttonEffect,
+                    $targetAllPosts, $popupDelaySeconds, $autoConvertCrm, $targetCourseId,
+                    $status, $displayOrder, $adminUser, $id
+                ]);
+            } else {
+                $stmt = $pdo->prepare("
+                    UPDATE updates_ads SET
+                        title = ?,
+                        slug = ?,
+                        headline = ?,
+                        subheadline = ?,
+                        image_url = ?,
+                        button_text = ?,
+                        target_all_posts = ?,
+                        popup_delay_seconds = ?,
+                        auto_convert_crm = ?,
+                        target_course_id = ?,
+                        status = ?,
+                        display_order = ?,
+                        updated_by = ?,
+                        updated_at = {$nowSql}
+                    WHERE id = ?
+                ");
+                $stmt->execute([
+                    $title, $slug, $headline, $subheadline, $imageUrl, $buttonText,
+                    $targetAllPosts, $popupDelaySeconds, $autoConvertCrm, $targetCourseId,
+                    $status, $displayOrder, $adminUser, $id
+                ]);
+            }
             $adId = $id;
         } else {
             // Insert
-            $stmt = $pdo->prepare("
-                INSERT INTO updates_ads (
-                    title, slug, headline, subheadline, image_url, button_text,
-                    target_all_posts, popup_delay_seconds, auto_convert_crm,
-                    target_course_id, status, display_order, created_by, updated_by,
-                    created_at, updated_at
-                ) VALUES (
-                    ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?,
-                    ?, ?, ?, ?, ?,
-                    {$nowSql}, {$nowSql}
-                )
-            ");
-            $stmt->execute([
-                $title, $slug, $headline, $subheadline, $imageUrl, $buttonText,
-                $targetAllPosts, $popupDelaySeconds, $autoConvertCrm,
-                $targetCourseId, $status, $displayOrder, $adminUser, $adminUser
-            ]);
+            if ($hasBtnCols) {
+                $stmt = $pdo->prepare("
+                    INSERT INTO updates_ads (
+                        title, slug, headline, subheadline, image_url, button_text,
+                        button_bg_color, button_text_color, button_effect,
+                        target_all_posts, popup_delay_seconds, auto_convert_crm,
+                        target_course_id, status, display_order, created_by, updated_by,
+                        created_at, updated_at
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?,
+                        ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        {$nowSql}, {$nowSql}
+                    )
+                ");
+                $stmt->execute([
+                    $title, $slug, $headline, $subheadline, $imageUrl, $buttonText,
+                    $buttonBgColor, $buttonTextColor, $buttonEffect,
+                    $targetAllPosts, $popupDelaySeconds, $autoConvertCrm,
+                    $targetCourseId, $status, $displayOrder, $adminUser, $adminUser
+                ]);
+            } else {
+                $stmt = $pdo->prepare("
+                    INSERT INTO updates_ads (
+                        title, slug, headline, subheadline, image_url, button_text,
+                        target_all_posts, popup_delay_seconds, auto_convert_crm,
+                        target_course_id, status, display_order, created_by, updated_by,
+                        created_at, updated_at
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        {$nowSql}, {$nowSql}
+                    )
+                ");
+                $stmt->execute([
+                    $title, $slug, $headline, $subheadline, $imageUrl, $buttonText,
+                    $targetAllPosts, $popupDelaySeconds, $autoConvertCrm,
+                    $targetCourseId, $status, $displayOrder, $adminUser, $adminUser
+                ]);
+            }
             $adId = (int)$pdo->lastInsertId();
         }
 
@@ -939,6 +1084,9 @@ function pepp_updates_save_ad(PDO $pdo, array $adData, array $postIds = [], arra
         }
 
         $pdo->commit();
+        if ($bannerFileToCleanup) {
+            pepp_updates_remove_banner_file($bannerFileToCleanup);
+        }
         return ['success' => true, 'id' => $adId, 'slug' => $slug];
     } catch (Throwable $e) {
         $pdo->rollBack();
@@ -1115,6 +1263,36 @@ function pepp_updates_get_ad_leads(PDO $pdo, array $filters = [], int $page = 1,
         $stmt->execute($params);
         $leads = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
+        foreach ($leads as &$ld) {
+            if (empty($ld['country_code'])) {
+                $sub = json_decode($ld['submitted_data'] ?? '{}', true) ?: [];
+                if (!empty($sub['country_code'])) {
+                    $ld['country_code'] = $sub['country_code'];
+                } elseif (strpos($ld['phone'] ?? '', '+') === 0) {
+                    // Extract leading dial code if E.164 formatted
+                    if (preg_match('/^(\+\d{1,4})(.*)$/', $ld['phone'], $m)) {
+                        $ld['country_code'] = $m[1];
+                        if (empty($ld['national_number'])) {
+                            $ld['national_number'] = ltrim($m[2]);
+                        }
+                    } else {
+                        $ld['country_code'] = '+91';
+                    }
+                } else {
+                    $ld['country_code'] = '+91';
+                }
+            }
+            if (empty($ld['national_number'])) {
+                $sub = json_decode($ld['submitted_data'] ?? '{}', true) ?: [];
+                if (!empty($sub['national_number'])) {
+                    $ld['national_number'] = $sub['national_number'];
+                } else {
+                    $ld['national_number'] = preg_replace('/^\+?\d{1,4}/', '', $ld['phone'] ?? '') ?: ($ld['phone'] ?? '');
+                }
+            }
+        }
+        unset($ld);
+
         return [
             'leads' => $leads,
             'total' => $total,
@@ -1124,5 +1302,525 @@ function pepp_updates_get_ad_leads(PDO $pdo, array $filters = [], int $page = 1,
     } catch (Throwable $e) {
         error_log('pepp_updates_get_ad_leads error: ' . $e->getMessage());
         return ['leads' => [], 'total' => 0, 'pages' => 0];
+    }
+}
+
+/**
+ * ─────────────────────────────────────────────────────────────
+ * PEPP UPDATES: ACTION BUTTONS & DOCUMENT ATTACHMENTS (FEATURE A & B)
+ * ─────────────────────────────────────────────────────────────
+ */
+
+/**
+ * Normalizes phone numbers for tel: links and storage.
+ * Preserves leading '+', strips formatting spaces, dashes, parentheses.
+ * Validates international numbers (5 to 20 digits).
+ */
+if (!function_exists('pepp_updates_normalize_phone')) {
+    function pepp_updates_normalize_phone(?string $rawPhone): ?string {
+        if ($rawPhone === null) return null;
+        $trimmed = trim($rawPhone);
+        if ($trimmed === '') return null;
+
+        // Reject letters or characters other than digits, +, -, (, ), ., and whitespace
+        if (preg_match('/[a-zA-Z]/', $trimmed) || preg_match('/[^\d\+\-\(\)\.\s]/', $trimmed)) {
+            return null;
+        }
+
+        $hasPlus = false;
+        if (strpos($trimmed, '+') === 0) {
+            $hasPlus = true;
+        } elseif (strpos($trimmed, '00') === 0) {
+            $hasPlus = true;
+            $trimmed = substr($trimmed, 2);
+        }
+
+        // Strip formatting characters, leave only digits
+        $digits = preg_replace('/[^\d]/', '', $trimmed);
+        if (strlen($digits) < 5 || strlen($digits) > 20) {
+            return null;
+        }
+
+        return ($hasPlus ? '+' : '') . $digits;
+    }
+}
+
+if (!function_exists('pepp_updates_get_safe_tel_url')) {
+    function pepp_updates_get_safe_tel_url(?string $rawPhone): ?string {
+        $normalized = pepp_updates_normalize_phone($rawPhone);
+        if ($normalized === null) {
+            return null;
+        }
+        return 'tel:' . $normalized;
+    }
+}
+
+if (!function_exists('pepp_updates_get_safe_mailto_url')) {
+    function pepp_updates_get_safe_mailto_url(?string $email, ?string $subject = null): ?string {
+        if ($email === null) return null;
+        $cleanEmail = trim($email);
+        if ($cleanEmail === '' || !filter_var($cleanEmail, FILTER_VALIDATE_EMAIL)) {
+            return null;
+        }
+        // Reject whitespace, null bytes, or multiple @ symbols
+        if (preg_match('/[\s\r\n\0]/', $cleanEmail) || substr_count($cleanEmail, '@') !== 1) {
+            return null;
+        }
+
+        $url = 'mailto:' . $cleanEmail;
+        if ($subject !== null) {
+            $cleanSubject = trim(str_replace(["\r", "\n", "%0d", "%0a", "%0D", "%0A"], '', $subject));
+            if ($cleanSubject !== '') {
+                $url .= '?subject=' . rawurlencode($cleanSubject);
+            }
+        }
+        return $url;
+    }
+}
+
+if (!function_exists('pepp_updates_get_safe_cta_url')) {
+    function pepp_updates_get_safe_cta_url(?string $url): ?string {
+        if ($url === null) return null;
+        $trimmed = trim($url);
+        if ($trimmed === '') return null;
+
+        // Check for dangerous schemes
+        if (preg_match('/^(javascript|data|vbscript|file|about):/i', $trimmed)) {
+            return null;
+        }
+
+        // Must be valid http/https or absolute relative path
+        if (preg_match('/^https?:\/\//i', $trimmed)) {
+            if (filter_var($trimmed, FILTER_VALIDATE_URL) !== false) {
+                return $trimmed;
+            }
+            return null;
+        }
+
+        // Relative internal path e.g. /admissions/apply
+        if (strpos($trimmed, '/') === 0 && strpos($trimmed, '//') !== 0) {
+            return $trimmed;
+        }
+
+        return null;
+    }
+}
+
+if (!function_exists('pepp_updates_sanitize_hex_color')) {
+    function pepp_updates_sanitize_hex_color(?string $color, string $default = '#6D28D9'): string {
+        if ($color === null) return $default;
+        $trimmed = trim($color);
+        if (preg_match('/^#([a-fA-F0-9]{3}|[a-fA-F0-9]{6})$/', $trimmed)) {
+            if (strlen($trimmed) === 4) {
+                return strtoupper('#' . $trimmed[1] . $trimmed[1] . $trimmed[2] . $trimmed[2] . $trimmed[3] . $trimmed[3]);
+            }
+            return strtoupper($trimmed);
+        }
+        return $default;
+    }
+}
+
+if (!function_exists('pepp_updates_sanitize_btn_style')) {
+    function pepp_updates_sanitize_btn_style(?string $style, string $default = 'solid'): string {
+        $allowed = ['solid', 'outline', 'soft', 'glass'];
+        $s = strtolower(trim((string)$style));
+        return in_array($s, $allowed, true) ? $s : $default;
+    }
+}
+
+if (!function_exists('pepp_updates_sanitize_btn_shape')) {
+    function pepp_updates_sanitize_btn_shape(?string $shape, string $default = 'rounded'): string {
+        $allowed = ['rounded', 'pill', 'square'];
+        $s = strtolower(trim((string)$shape));
+        return in_array($s, $allowed, true) ? $s : $default;
+    }
+}
+
+/**
+ * Sanitizes button icon identifier (e.g. phone, envelope, download, external-link).
+ */
+if (!function_exists('pepp_updates_sanitize_btn_icon')) {
+    function pepp_updates_sanitize_btn_icon(?string $icon, string $default = 'none'): string {
+        if ($icon === null) return $default;
+        $trimmed = strtolower(trim($icon));
+        if ($trimmed === '' || $trimmed === 'none') return 'none';
+        if (preg_match('/^[a-z0-9_-]{1,50}$/', $trimmed)) {
+            return $trimmed;
+        }
+        return $default;
+    }
+}
+
+/**
+ * Formats bytes into a human-readable string.
+ */
+if (!function_exists('pepp_updates_format_filesize')) {
+    function pepp_updates_format_filesize(int $bytes): string {
+        if ($bytes <= 0) return '0 B';
+        $units = ['B', 'KB', 'MB', 'GB'];
+        $power = min((int)floor(log($bytes, 1024)), count($units) - 1);
+        $size = $bytes / pow(1024, $power);
+        return round($size, $power > 1 ? 1 : 0) . ' ' . $units[$power];
+    }
+}
+
+/**
+ * Uploads a document attachment safely.
+ *
+ * Rules:
+ * - Allowed extensions: PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX
+ * - Size limit: 10MB (10 * 1024 * 1024 bytes)
+ * - Server-side MIME verification with finfo
+ * - Protection against path traversal, null bytes, double extensions, executable code
+ * - Stored with collision-safe randomized filename
+ * - Target directory protected by .htaccess (no script execution)
+ */
+if (!function_exists('pepp_updates_upload_document')) {
+    function pepp_updates_upload_document(array $file, ?string $oldDbPath = null): array {
+        if (empty($file['name']) || ($file['error'] ?? UPLOAD_ERR_OK) !== UPLOAD_ERR_OK) {
+            return ['success' => false, 'error' => 'No file uploaded or upload error occurred.'];
+        }
+
+        // 10MB file size limit
+        $maxSize = 10 * 1024 * 1024;
+        if ($file['size'] > $maxSize) {
+            return ['success' => false, 'error' => 'Document exceeds maximum allowed size (10 MB).'];
+        }
+
+        // Extension check
+        $clientName = basename($file['name']);
+        // Clean null bytes and control chars
+        $clientName = str_replace(["\0", "\r", "\n"], '', $clientName);
+        $ext = strtolower(pathinfo($clientName, PATHINFO_EXTENSION));
+
+        $allowedExts = ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx'];
+        if (!in_array($ext, $allowedExts, true)) {
+            return ['success' => false, 'error' => 'Invalid file extension. Allowed formats: PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX.'];
+        }
+
+        // Reject dangerous double extensions (e.g. file.php.pdf, file.exe.docx)
+        if (preg_match('/\.(php[0-9]?|phtml|cgi|pl|py|sh|asp|aspx|exe|dll|bat|cmd|vbs|jar)\./i', $clientName)) {
+            return ['success' => false, 'error' => 'Dangerous double-extension detected in filename.'];
+        }
+
+        // Server-side MIME inspection
+        $tmpPath = $file['tmp_name'];
+        $finfo = finfo_open(FILEINFO_MIME_TYPE);
+        $detectedMime = finfo_file($finfo, $tmpPath);
+        finfo_close($finfo);
+
+        $allowedMimes = [
+            'application/pdf' => ['pdf'],
+            'application/msword' => ['doc'],
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document' => ['docx'],
+            'application/vnd.ms-excel' => ['xls'],
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' => ['xlsx'],
+            'application/vnd.ms-powerpoint' => ['ppt'],
+            'application/vnd.openxmlformats-officedocument.presentationml.presentation' => ['pptx'],
+            // Fallbacks for Zip-based OpenXML formats on certain OS/PHP configurations
+            'application/zip' => ['docx', 'xlsx', 'pptx'],
+            'application/x-zip' => ['docx', 'xlsx', 'pptx'],
+            'application/octet-stream' => ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx']
+        ];
+
+        if (!isset($allowedMimes[$detectedMime])) {
+            return ['success' => false, 'error' => 'Invalid document MIME type: ' . htmlspecialchars($detectedMime)];
+        }
+
+        if (!in_array($ext, $allowedMimes[$detectedMime], true)) {
+            return ['success' => false, 'error' => 'MIME type ' . htmlspecialchars($detectedMime) . ' does not match extension .' . $ext];
+        }
+
+        // Ensure storage directory exists
+        $targetDir = PEPP_UPDATES_DOCUMENTS_DIR;
+        if (!is_dir($targetDir)) {
+            if (!@mkdir($targetDir, 0755, true) && !is_dir($targetDir)) {
+                return ['success' => false, 'error' => 'Failed to initialize document storage directory.'];
+            }
+        }
+
+        // Ensure .htaccess exists inside target directory to deny direct execution of scripts
+        $htaccessFile = $targetDir . '/.htaccess';
+        if (!file_exists($htaccessFile)) {
+            $htaccessContent = "# Deny direct execution of scripts in documents directory\n"
+                . "Options -Indexes -ExecCGI\n"
+                . "<FilesMatch \"(?i)\\.(php[0-9]?|phtml|phps|cgi|pl|py|sh|asp|aspx|exe|dll|bat|cmd|vbs|jar)$\">\n"
+                . "    SetHandler default-handler\n"
+                . "    Order Deny,Allow\n"
+                . "    Deny from all\n"
+                . "</FilesMatch>\n"
+                . "php_flag engine off\n"
+                . "RemoveHandler .php .phtml\n";
+            @file_put_contents($htaccessFile, $htaccessContent);
+        }
+
+        // Generate collision-safe random storage filename (16 hex chars)
+        $uniqueName = 'doc_' . bin2hex(random_bytes(8)) . '_' . time() . '.' . $ext;
+        $targetPath = $targetDir . '/' . $uniqueName;
+        $dbPath = 'uploads/updates/documents/' . $uniqueName;
+
+        // Move file
+        $uploaded = @move_uploaded_file($tmpPath, $targetPath);
+        if (!$uploaded && file_exists($tmpPath)) {
+            $uploaded = @copy($tmpPath, $targetPath);
+        }
+
+        if (!$uploaded) {
+            return ['success' => false, 'error' => 'Failed to write document to storage.'];
+        }
+
+        // Sanitize original display filename
+        $cleanOriginal = preg_replace('/[^a-zA-Z0-9_\-\. ]/', '_', $clientName);
+        if (empty($cleanOriginal)) {
+            $cleanOriginal = 'document.' . $ext;
+        }
+
+        return [
+            'success'           => true,
+            'path'              => $uniqueName,
+            'storage_filename'  => $uniqueName,
+            'file_path'         => $dbPath,
+            'original_filename' => $cleanOriginal,
+            'file_size'         => (int)$file['size'],
+            'mime_type'         => $detectedMime,
+            'file_ext'          => $ext,
+            'full_path'         => $targetPath
+        ];
+    }
+}
+
+/**
+ * Removes a document file from storage safely.
+ * Strictly verified to reside inside PEPP_UPDATES_DOCUMENTS_DIR.
+ */
+if (!function_exists('pepp_updates_remove_document_file')) {
+    function pepp_updates_remove_document_file(?string $dbPath): bool {
+        if (empty($dbPath)) return false;
+
+        $docDir = defined('PEPP_UPDATES_DOCUMENTS_DIR') ? PEPP_UPDATES_DOCUMENTS_DIR : dirname(__DIR__) . '/uploads/updates/documents';
+        $realDocDir = realpath($docDir);
+        if (!$realDocDir) {
+            $realDocDir = $docDir;
+        }
+
+        $cleanPath = str_replace('\\', '/', $dbPath);
+        // Reject any directory traversal or null bytes
+        if (strpos($cleanPath, '..') !== false || strpos($cleanPath, "\0") !== false) {
+            return false;
+        }
+        // Reject absolute paths outside the documents directory
+        if (strpos($cleanPath, '/') === 0 && !str_starts_with($cleanPath, $docDir)) {
+            return false;
+        }
+
+        $filename = basename($cleanPath);
+        $fullPath = rtrim($realDocDir, '/\\') . DIRECTORY_SEPARATOR . $filename;
+
+        if (!file_exists($fullPath)) {
+            return false;
+        }
+
+        return @unlink($fullPath);
+    }
+}
+
+/**
+ * Retrieves all attachments for a specific post.
+ */
+if (!function_exists('pepp_updates_get_post_attachments')) {
+    function pepp_updates_get_post_attachments(PDO $pdo, int $postId, bool $activeOnly = false): array {
+        if (!pepp_updates_tables_exist($pdo)) return [];
+        try {
+            $sql = "SELECT * FROM updates_post_attachments WHERE post_id = ?";
+            if ($activeOnly) {
+                $sql .= " AND is_active = 1";
+            }
+            $sql .= " ORDER BY display_order ASC, id ASC";
+            $stmt = $pdo->prepare($sql);
+            $stmt->execute([$postId]);
+            return $stmt->fetchAll(PDO::FETCH_ASSOC);
+        } catch (Throwable $e) {
+            error_log('pepp_updates_get_post_attachments error: ' . $e->getMessage());
+            return [];
+        }
+    }
+}
+
+/**
+ * Retrieves a single attachment by ID.
+ */
+if (!function_exists('pepp_updates_get_attachment_by_id')) {
+    function pepp_updates_get_attachment_by_id(PDO $pdo, int $attachmentId): ?array {
+        try {
+            $stmt = $pdo->prepare("SELECT * FROM updates_post_attachments WHERE id = ? LIMIT 1");
+            $stmt->execute([$attachmentId]);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            return $row ?: null;
+        } catch (Throwable $e) {
+            error_log('pepp_updates_get_attachment_by_id error: ' . $e->getMessage());
+            return null;
+        }
+    }
+}
+
+/**
+ * Deletes an attachment record and unlinks its physical file.
+ */
+if (!function_exists('pepp_updates_delete_attachment')) {
+    function pepp_updates_delete_attachment(PDO $pdo, int $attachmentId, ?int $postId = null): bool {
+        try {
+            $sql = "SELECT id, post_id, file_path FROM updates_post_attachments WHERE id = ?";
+            $params = [$attachmentId];
+            if ($postId !== null) {
+                $sql .= " AND post_id = ?";
+                $params[] = $postId;
+            }
+            $stmt = $pdo->prepare($sql);
+            $stmt->execute($params);
+            $att = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$att) return false;
+
+            $delStmt = $pdo->prepare("DELETE FROM updates_post_attachments WHERE id = ?");
+            $deleted = $delStmt->execute([$attachmentId]);
+            if ($deleted) {
+                pepp_updates_remove_document_file($att['file_path']);
+                return true;
+            }
+            return false;
+        } catch (Throwable $e) {
+            error_log('pepp_updates_delete_attachment error: ' . $e->getMessage());
+            return false;
+        }
+    }
+}
+
+/**
+ * Builds CSS style declarations for a custom action or download button.
+ */
+if (!function_exists('pepp_updates_build_button_css')) {
+    function pepp_updates_build_button_css(string $bgColor, string $textColor, string $style = 'solid', string $shape = 'rounded'): string {
+        $bgHex = pepp_updates_sanitize_hex_color($bgColor, '#10B981');
+        $textHex = pepp_updates_sanitize_hex_color($textColor, '#FFFFFF');
+        $styleVal = pepp_updates_sanitize_btn_style($style, 'solid');
+        $shapeVal = pepp_updates_sanitize_btn_shape($shape, 'rounded');
+
+        // Parse hex to RGB
+        $cleanHex = ltrim($bgHex, '#');
+        if (strlen($cleanHex) === 3) {
+            $r = hexdec(substr($cleanHex, 0, 1) . substr($cleanHex, 0, 1));
+            $g = hexdec(substr($cleanHex, 1, 1) . substr($cleanHex, 1, 1));
+            $b = hexdec(substr($cleanHex, 2, 1) . substr($cleanHex, 2, 1));
+        } else {
+            $r = hexdec(substr($cleanHex, 0, 2));
+            $g = hexdec(substr($cleanHex, 2, 2));
+            $b = hexdec(substr($cleanHex, 4, 2));
+        }
+
+        $cssRules = [];
+
+        // Shape
+        if ($shapeVal === 'pill') {
+            $cssRules[] = 'border-radius: 9999px';
+        } elseif ($shapeVal === 'square') {
+            $cssRules[] = 'border-radius: 2px';
+        } else {
+            $cssRules[] = 'border-radius: 8px';
+        }
+
+        // Style
+        if ($styleVal === 'outline') {
+            $cssRules[] = 'background: transparent';
+            $cssRules[] = "color: {$bgHex}";
+            $cssRules[] = "border: 2px solid {$bgHex}";
+            $cssRules[] = "box-shadow: none";
+        } elseif ($styleVal === 'soft') {
+            $cssRules[] = "background: rgba({$r},{$g},{$b},0.12)";
+            $cssRules[] = "color: {$bgHex}";
+            $cssRules[] = "border: 1.5px solid rgba({$r},{$g},{$b},0.28)";
+            $cssRules[] = "box-shadow: none";
+        } elseif ($styleVal === 'glass') {
+            $cssRules[] = "background: rgba({$r},{$g},{$b},0.38)";
+            $cssRules[] = "color: {$textHex}";
+            $cssRules[] = "border: 1.5px solid rgba({$r},{$g},{$b},0.55)";
+            $cssRules[] = "backdrop-filter: blur(10px)";
+            $cssRules[] = "-webkit-backdrop-filter: blur(10px)";
+            $cssRules[] = "box-shadow: 0 4px 14px 0 rgba({$r},{$g},{$b},0.25)";
+        } else {
+            // solid default
+            $cssRules[] = "background: {$bgHex}";
+            $cssRules[] = "color: {$textHex}";
+            $cssRules[] = "border: 1.5px solid {$bgHex}";
+            $cssRules[] = "box-shadow: 0 2px 8px 0 rgba({$r},{$g},{$b},0.28)";
+        }
+
+        return implode('; ', $cssRules) . ';';
+    }
+}
+
+/**
+ * Returns clean inline SVG icon for button labels.
+ */
+if (!function_exists('pepp_updates_get_icon_svg')) {
+    function pepp_updates_get_icon_svg(string $iconName): string {
+        $norm = strtolower(trim($iconName));
+        switch ($norm) {
+            case 'phone':
+            case 'tel':
+            case 'call':
+                return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></svg>';
+
+            case 'phone-call':
+                return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/><path d="M14.05 2a9 9 0 0 1 8 7.94"/><path d="M14.05 6A5 5 0 0 1 18 10"/></svg>';
+
+            case 'headset':
+                return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>';
+
+            case 'envelope':
+            case 'email':
+            case 'mail':
+                return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>';
+
+            case 'paper-plane':
+                return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>';
+
+            case 'external-link':
+            case 'link':
+                return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>';
+
+            case 'arrow-right':
+                return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>';
+
+            case 'globe':
+                return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>';
+
+            case 'hand-pointer':
+                return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 11V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v0"/><path d="M14 10V4a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v2"/><path d="M10 10.5V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>';
+
+            case 'download':
+                return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
+
+            case 'none':
+            default:
+                return '';
+        }
+    }
+}
+
+/**
+ * Returns formatted file icon SVG based on file extension.
+ */
+if (!function_exists('pepp_updates_get_file_icon_svg')) {
+    function pepp_updates_get_file_icon_svg(string $ext): string {
+        $norm = strtolower(trim($ext));
+        if ($norm === 'pdf') {
+            return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#DC2626" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M10 12v6"/><path d="M10 15h3a1.5 1.5 0 0 0 0-3h-3"/></svg>';
+        } elseif (in_array($norm, ['doc', 'docx'], true)) {
+            return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#2563EB" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>';
+        } elseif (in_array($norm, ['xls', 'xlsx'], true)) {
+            return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M8 13h8"/><path d="M8 17h8"/><path d="M12 11v8"/></svg>';
+        } elseif (in_array($norm, ['ppt', 'pptx'], true)) {
+            return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#D97706" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><circle cx="12" cy="14" r="3"/></svg>';
+        }
+        return '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#4B5563" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
     }
 }

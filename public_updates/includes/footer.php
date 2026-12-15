@@ -47,6 +47,6 @@ if (!defined('PEPP_PUBLIC_UPDATES_PORTAL')) {
     </footer>
 
     <!-- Portal JavaScript -->
-    <script src="/assets/js/main.js" defer></script>
+    <script src="/assets/js/main.js?v=<?php echo file_exists(__DIR__ . '/../assets/js/main.js') ? filemtime(__DIR__ . '/../assets/js/main.js') : '20261023'; ?>" defer></script>
 </body>
 </html>

@@ -140,6 +140,24 @@ document.addEventListener('DOMContentLoaded', function() {
         var geoChoice = localStorage.getItem('pepp_geo_choice');
         var isSingleUpdate = document.querySelector('.single-update') !== null || document.querySelector('.article-header') !== null;
 
+        // Auto-recover if browser permission query reports granted, or if permissions state is 'prompt' while local storage was stuck as denied
+        if (navigator.permissions && navigator.permissions.query) {
+            navigator.permissions.query({ name: 'geolocation' }).then(function(p) {
+                if (p.state === 'granted') {
+                    localStorage.setItem('pepp_geo_choice', 'granted');
+                    navigator.geolocation.getCurrentPosition(function(pos) {
+                        sendLocationData('granted', pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy);
+                    }, function() {}, { timeout: 10000, maximumAge: 3600000 });
+                } else if (p.state === 'prompt' && geoChoice === 'denied') {
+                    localStorage.removeItem('pepp_geo_choice');
+                    geoChoice = null;
+                    if (isSingleUpdate) {
+                        setTimeout(showLocationPrompt, 500);
+                    }
+                }
+            }).catch(function() {});
+        }
+
         if (geoChoice === 'granted' && navigator.geolocation) {
             navigator.geolocation.getCurrentPosition(function(pos) {
                 sendLocationData('granted', pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy);
@@ -154,24 +172,42 @@ document.addEventListener('DOMContentLoaded', function() {
     } catch (e) {}
 
     function sendLocationData(status, lat, lng, acc) {
-        var data = 'action=location&status=' + encodeURIComponent(status) +
-                   (lat ? ('&lat=' + encodeURIComponent(lat)) : '') +
-                   (lng ? ('&lng=' + encodeURIComponent(lng)) : '') +
-                   (acc ? ('&accuracy=' + encodeURIComponent(acc)) : '');
+        var postEl = document.querySelector('[data-post-id]');
+        var postId = postEl ? (postEl.getAttribute('data-post-id') || '') : '';
 
+        var data = 'action=location&status=' + encodeURIComponent(status) +
+                   (postId ? ('&post_id=' + encodeURIComponent(postId)) : '') +
+                   (lat !== null && lat !== undefined ? ('&lat=' + encodeURIComponent(lat)) : '') +
+                   (lng !== null && lng !== undefined ? ('&lng=' + encodeURIComponent(lng)) : '') +
+                   (acc !== null && acc !== undefined ? ('&accuracy=' + encodeURIComponent(acc)) : '');
+
+        var endpoint = '/track.php';
+        if (window.peppPublicBase && typeof window.peppPublicBase === 'string') {
+            endpoint = window.peppPublicBase.replace(/\/$/, '') + '/track.php';
+        }
+
+        var beaconSent = false;
         if (navigator.sendBeacon) {
-            var formData = new FormData();
-            formData.append('action', 'location');
-            formData.append('status', status);
-            if (lat) formData.append('lat', lat);
-            if (lng) formData.append('lng', lng);
-            if (acc) formData.append('accuracy', acc);
-            navigator.sendBeacon('/track.php', formData);
-        } else {
-            fetch('/track.php', {
+            try {
+                var formData = new FormData();
+                formData.append('action', 'location');
+                formData.append('status', status);
+                if (postId) formData.append('post_id', postId);
+                if (lat !== null && lat !== undefined) formData.append('lat', lat);
+                if (lng !== null && lng !== undefined) formData.append('lng', lng);
+                if (acc !== null && acc !== undefined) formData.append('accuracy', acc);
+                beaconSent = navigator.sendBeacon(endpoint, formData);
+            } catch (e) {
+                beaconSent = false;
+            }
+        }
+
+        if (!beaconSent) {
+            fetch(endpoint, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                 body: data,
+                credentials: 'same-origin',
                 keepalive: true
             }).catch(function() {});
         }
@@ -217,9 +253,13 @@ document.addEventListener('DOMContentLoaded', function() {
                         sendLocationData('granted', pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy);
                         showToast('Location enabled for regional alerts!');
                     }, function(err) {
-                        localStorage.setItem('pepp_geo_choice', 'denied');
-                        sendLocationData('denied', null, null, null);
-                    }, { timeout: 10000, maximumAge: 3600000 });
+                        if (err && err.code === 1) {
+                            localStorage.setItem('pepp_geo_choice', 'denied');
+                            sendLocationData('denied', null, null, null);
+                        } else {
+                            console.warn('Geolocation request failed or timed out:', err);
+                        }
+                    }, { enableHighAccuracy: false, timeout: 15000, maximumAge: 300000 });
                 } else {
                     localStorage.setItem('pepp_geo_choice', 'denied');
                 }
@@ -227,7 +267,7 @@ document.addEventListener('DOMContentLoaded', function() {
         }
     }
 
-    // 6. PEPP Updates — Phase 3: Popup Ad Controller
+    // 6. PEPP Updates - Phase 3: Popup Ad Controller
     (function initPopupAd() {
         var modalRoot = document.getElementById('pepp-ad-modal-root');
         if (!modalRoot) return;
@@ -261,6 +301,234 @@ document.addEventListener('DOMContentLoaded', function() {
         var alertEl = document.getElementById('pepp-ad-alert');
         var submitBtn = document.getElementById('pepp-ad-submit-btn');
 
+        // Banner fallback: hide empty or broken banner without affecting popup form
+        var bannerWrap = modalRoot.querySelector('.pepp-ad-banner');
+        if (bannerWrap) {
+            var bannerImg = bannerWrap.querySelector('img');
+            if (bannerImg) {
+                if (bannerImg.complete && (bannerImg.naturalWidth === 0 || bannerImg.naturalHeight === 0)) {
+                    bannerWrap.style.display = 'none';
+                } else {
+                    bannerImg.addEventListener('error', function() {
+                        bannerWrap.style.display = 'none';
+                    });
+                }
+            }
+        }
+
+        // Country Selector Elements
+        var countrySelectWrap = document.getElementById('pepp-country-select-wrap');
+        var countryToggleBtn = document.getElementById('pepp-country-toggle');
+        var countryMenu = document.getElementById('pepp-country-menu');
+        var countrySearchInput = document.getElementById('pepp-country-search');
+        var countryListEl = document.getElementById('pepp-country-list');
+        var hiddenCountryCode = document.getElementById('pepp_selected_country_code');
+        var countryFlagEl = document.getElementById('pepp-country-flag');
+        var countryDialEl = document.getElementById('pepp-country-dial');
+        var phoneInput = document.getElementById('pepp_lead_phone') || formEl.querySelector('input[type="tel"]');
+        var phoneHint = document.getElementById('pepp-phone-hint');
+
+        var currentCountry = {
+            dial: '+91',
+            code: 'IN',
+            min: 10,
+            max: 10,
+            placeholder: 'Enter your 10-digit WhatsApp number'
+        };
+
+        function closeCountryMenu() {
+            if (countryMenu) {
+                countryMenu.style.display = 'none';
+                if (countryToggleBtn) countryToggleBtn.setAttribute('aria-expanded', 'false');
+            }
+        }
+
+        function openCountryMenu() {
+            if (countryMenu) {
+                countryMenu.style.display = 'block';
+                if (countryToggleBtn) countryToggleBtn.setAttribute('aria-expanded', 'true');
+                if (countrySearchInput) {
+                    countrySearchInput.value = '';
+                    filterCountryItems('');
+                    setTimeout(function() { countrySearchInput.focus(); }, 50);
+                }
+            }
+        }
+
+        function filterCountryItems(query) {
+            if (!countryListEl) return;
+            var q = (query || '').toLowerCase().trim();
+            var items = countryListEl.querySelectorAll('.pepp-country-item');
+            for (var i = 0; i < items.length; i++) {
+                var item = items[i];
+                var name = (item.getAttribute('data-name') || '').toLowerCase();
+                var dial = (item.getAttribute('data-dial') || '').toLowerCase();
+                var code = (item.getAttribute('data-code') || '').toLowerCase();
+                if (q === '' || name.indexOf(q) !== -1 || dial.indexOf(q) !== -1 || code.indexOf(q) !== -1) {
+                    item.style.display = '';
+                } else {
+                    item.style.display = 'none';
+                }
+            }
+        }
+
+        if (countryToggleBtn && countryMenu) {
+            countryToggleBtn.addEventListener('click', function(e) {
+                e.preventDefault();
+                e.stopPropagation();
+                if (countryMenu.style.display === 'none' || countryMenu.style.display === '') {
+                    openCountryMenu();
+                } else {
+                    closeCountryMenu();
+                }
+            });
+
+            if (countrySearchInput) {
+                countrySearchInput.addEventListener('input', function() {
+                    filterCountryItems(this.value);
+                });
+                countrySearchInput.addEventListener('click', function(e) {
+                    e.stopPropagation();
+                });
+                countrySearchInput.addEventListener('keydown', function(e) {
+                    if (e.key === 'Escape' || e.keyCode === 27) {
+                        e.stopPropagation();
+                        closeCountryMenu();
+                        if (countryToggleBtn) countryToggleBtn.focus();
+                    }
+                });
+            }
+
+            if (countryListEl) {
+                countryListEl.addEventListener('click', function(e) {
+                    var item = e.target.closest('.pepp-country-item');
+                    if (!item) return;
+
+                    var dial = item.getAttribute('data-dial') || '+91';
+                    var code = item.getAttribute('data-code') || 'IN';
+                    var flag = item.getAttribute('data-flag') || '🇮🇳';
+                    var min = parseInt(item.getAttribute('data-min') || '10', 10);
+                    var max = parseInt(item.getAttribute('data-max') || '10', 10);
+                    var placeholder = item.getAttribute('data-placeholder') || 'Enter WhatsApp number';
+
+                    currentCountry = {
+                        dial: dial,
+                        code: code,
+                        min: min,
+                        max: max,
+                        placeholder: placeholder
+                    };
+
+                    if (hiddenCountryCode) hiddenCountryCode.value = dial;
+                    if (countryFlagEl) countryFlagEl.textContent = flag;
+                    if (countryDialEl) countryDialEl.textContent = dial;
+                    if (phoneInput) {
+                        phoneInput.placeholder = placeholder;
+                        phoneInput.focus();
+                    }
+                    if (phoneHint) {
+                        phoneHint.textContent = 'Enter your WhatsApp number without ' + dial;
+                    }
+
+                    var allItems = countryListEl.querySelectorAll('.pepp-country-item');
+                    for (var j = 0; j < allItems.length; j++) {
+                        allItems[j].classList.remove('is-selected');
+                    }
+                    item.classList.add('is-selected');
+
+                    closeCountryMenu();
+                });
+            }
+
+            document.addEventListener('click', function(e) {
+                if (countrySelectWrap && !countrySelectWrap.contains(e.target)) {
+                    closeCountryMenu();
+                }
+            });
+        }
+
+        function validatePhoneClient(phone, dial) {
+            var raw = (phone || '').trim();
+            if (raw === '') {
+                return 'Please enter your WhatsApp number.';
+            }
+            if (/[a-zA-Z]/.test(raw)) {
+                return 'Phone number must contain only numbers.';
+            }
+
+            var dialDigits = (dial || '+91').replace(/\D/g, '') || '91';
+            var digits = raw.replace(/\D/g, '');
+
+            // Strip redundant leading country dial code if user pasted full number
+            if (digits.indexOf(dialDigits) === 0 && digits.length > 10) {
+                var candidate = digits.substring(dialDigits.length);
+                if (candidate.length >= 8) {
+                    digits = candidate;
+                }
+            }
+
+            var dialCode = '+' + dialDigits;
+
+            if (dialCode === '+91') {
+                if (digits.length === 11 && digits.charAt(0) === '0') {
+                    digits = digits.substring(1);
+                }
+                if (digits.length !== 10) {
+                    return 'Please enter a valid 10-digit WhatsApp number for India.';
+                }
+                if (!/^[6-9]\d{9}$/.test(digits)) {
+                    return 'Indian mobile numbers must start with 6, 7, 8, or 9.';
+                }
+            } else if (dialCode === '+966') {
+                if (digits.length === 10 && digits.charAt(0) === '0') {
+                    digits = digits.substring(1);
+                }
+                if (digits.length !== 9) {
+                    return 'Please enter a valid 9-digit WhatsApp number for Saudi Arabia.';
+                }
+                if (!/^5\d{8}$/.test(digits)) {
+                    return 'Saudi mobile numbers must start with 5 (e.g. 5XXXXXXXX).';
+                }
+            } else if (dialCode === '+971') {
+                if (digits.length === 10 && digits.charAt(0) === '0') {
+                    digits = digits.substring(1);
+                }
+                if (digits.length !== 9) {
+                    return 'Please enter a valid 9-digit WhatsApp number for UAE.';
+                }
+                if (!/^5\d{8}$/.test(digits)) {
+                    return 'UAE mobile numbers must start with 5 (e.g. 5XXXXXXXX).';
+                }
+            } else if (dialCode === '+974' || dialCode === '+968' || dialCode === '+965' || dialCode === '+973') {
+                if (digits.length !== 8) {
+                    return 'Please enter a valid 8-digit WhatsApp number.';
+                }
+            } else if (dialCode === '+1') {
+                if (digits.length === 11 && digits.charAt(0) === '1') {
+                    digits = digits.substring(1);
+                }
+                if (digits.length !== 10) {
+                    return 'Please enter a valid 10-digit number for United States/Canada.';
+                }
+                if (!/^[2-9]\d{2}[2-9]\d{6}$/.test(digits)) {
+                    return 'Invalid North American phone format (area code must start with 2-9).';
+                }
+            } else if (dialCode === '+44') {
+                if (digits.length === 11 && digits.charAt(0) === '0') {
+                    digits = digits.substring(1);
+                }
+                if (digits.length !== 10) {
+                    return 'Please enter a valid 10-digit WhatsApp number for the UK.';
+                }
+            } else {
+                if (digits.length < 6 || digits.length > 15) {
+                    return 'Please enter a valid phone number (6 to 15 digits).';
+                }
+            }
+
+            return null; // Valid
+        }
+
         function openModal() {
             if (isModalOpen) return;
             isModalOpen = true;
@@ -285,6 +553,7 @@ document.addEventListener('DOMContentLoaded', function() {
             isModalOpen = false;
             modalRoot.style.display = 'none';
             document.body.style.overflow = '';
+            closeCountryMenu();
 
             try {
                 sessionStorage.setItem(sessionKey, '1');
@@ -364,17 +633,30 @@ document.addEventListener('DOMContentLoaded', function() {
                     alertEl.textContent = '';
                 }
 
-                // Client-side quick check
-                var isValid = true;
+                // Client-side required fields check
                 var requiredInputs = formEl.querySelectorAll('[required]');
                 for (var i = 0; i < requiredInputs.length; i++) {
                     var inp = requiredInputs[i];
                     if (!inp.value || inp.value.trim() === '') {
-                        isValid = false;
                         inp.focus();
                         if (alertEl) {
                             alertEl.className = 'pepp-ad-alert error';
                             alertEl.textContent = 'Please fill in all required fields.';
+                            alertEl.style.display = 'block';
+                        }
+                        return;
+                    }
+                }
+
+                // Client-side international phone validation
+                if (phoneInput) {
+                    var dial = hiddenCountryCode ? hiddenCountryCode.value : '+91';
+                    var phoneErr = validatePhoneClient(phoneInput.value, dial);
+                    if (phoneErr) {
+                        phoneInput.focus();
+                        if (alertEl) {
+                            alertEl.className = 'pepp-ad-alert error';
+                            alertEl.textContent = phoneErr;
                             alertEl.style.display = 'block';
                         }
                         return;

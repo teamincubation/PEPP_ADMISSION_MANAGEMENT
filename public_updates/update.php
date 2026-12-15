@@ -85,7 +85,7 @@ $activeNav = '';
 require_once __DIR__ . '/includes/header.php';
 ?>
 
-<div class="container single-update" style="padding-top:2rem;padding-bottom:3rem;">
+<div class="container single-update" data-post-id="<?php echo (int)$post['id']; ?>" style="padding-top:2rem;padding-bottom:3rem;">
     <!-- Breadcrumbs -->
     <nav class="breadcrumbs" aria-label="Breadcrumbs">
         <a href="/">Home</a>
@@ -261,6 +261,13 @@ require_once __DIR__ . '/includes/header.php';
 </div>
 
 <?php if (!empty($eligibleAd)): ?>
+    <?php
+    $countryList = pepp_get_country_dial_codes();
+    $btnBg = !empty($eligibleAd['button_bg_color']) ? htmlspecialchars($eligibleAd['button_bg_color']) : '#6D28D9';
+    $btnText = !empty($eligibleAd['button_text_color']) ? htmlspecialchars($eligibleAd['button_text_color']) : '#FFFFFF';
+    $isGlass = (!empty($eligibleAd['button_effect']) && $eligibleAd['button_effect'] === 'glassmorphism');
+    $btnClass = 'btn-ad-submit' . ($isGlass ? ' btn-ad-glass' : '');
+    ?>
     <div id="pepp-ad-modal-root"
          class="pepp-ad-modal"
          role="dialog"
@@ -275,11 +282,14 @@ require_once __DIR__ . '/includes/header.php';
             <button type="button" class="pepp-ad-close" aria-label="Close dialog" data-action="close">&times;</button>
 
             <div class="pepp-ad-content">
-                <?php if (!empty($eligibleAd['image_url'])): ?>
-                    <div class="pepp-ad-media">
-                        <img src="<?php echo htmlspecialchars($eligibleAd['image_url']); ?>" alt="<?php echo htmlspecialchars($eligibleAd['headline'] ?: $eligibleAd['title']); ?>" loading="lazy">
+                <?php if (!empty($eligibleAd['image_url'])): 
+                    $adBannerUrl = pepp_public_resolve_banner($eligibleAd['image_url']);
+                    if (!empty($adBannerUrl)):
+                ?>
+                    <div class="pepp-ad-banner">
+                        <img src="<?php echo htmlspecialchars($adBannerUrl); ?>" alt="<?php echo htmlspecialchars($eligibleAd['headline'] ?: $eligibleAd['title']); ?>" loading="lazy" onerror="this.onerror=null; var p=this.closest('.pepp-ad-banner'); if(p){ p.style.display='none'; }">
                     </div>
-                <?php endif; ?>
+                <?php endif; endif; ?>
 
                 <div class="pepp-ad-body">
                     <?php if (!empty($eligibleAd['headline'])): ?>
@@ -312,8 +322,41 @@ require_once __DIR__ . '/includes/header.php';
                                     <input type="text" id="pepp_lead_name" name="name" class="pepp-form-control" placeholder="Enter your full name" required>
                                 </div>
                                 <div class="pepp-form-group">
-                                    <label for="pepp_lead_phone">Mobile Number <span class="req">*</span></label>
-                                    <input type="tel" id="pepp_lead_phone" name="phone" class="pepp-form-control" placeholder="10-digit mobile number" required pattern="[0-9]{10}">
+                                    <label for="pepp_lead_phone">WhatsApp Number <span class="req">*</span></label>
+                                    <div class="pepp-phone-field-wrapper">
+                                        <div class="pepp-country-select-dropdown" id="pepp-country-select-wrap">
+                                            <input type="hidden" name="country_code" id="pepp_selected_country_code" value="+91">
+                                            <button type="button" class="pepp-country-btn" id="pepp-country-toggle" aria-haspopup="listbox" aria-expanded="false" aria-label="Select Country Code">
+                                                <span class="pepp-country-flag" id="pepp-country-flag">🇮🇳</span>
+                                                <span class="pepp-country-code-text" id="pepp-country-dial">+91</span>
+                                                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>
+                                            </button>
+                                            <div class="pepp-country-menu" id="pepp-country-menu" role="listbox" style="display:none;">
+                                                <div class="pepp-country-search-box">
+                                                    <input type="text" id="pepp-country-search" class="pepp-country-search-input" placeholder="Search country or code..." autocomplete="off">
+                                                </div>
+                                                <ul class="pepp-country-list" id="pepp-country-list">
+                                                    <?php foreach ($countryList as $c): ?>
+                                                        <li class="pepp-country-item <?php echo $c['dial'] === '+91' ? 'is-selected' : ''; ?>"
+                                                            role="option"
+                                                            data-dial="<?php echo htmlspecialchars($c['dial']); ?>"
+                                                            data-code="<?php echo htmlspecialchars($c['code']); ?>"
+                                                            data-name="<?php echo htmlspecialchars($c['name']); ?>"
+                                                            data-flag="<?php echo htmlspecialchars($c['flag']); ?>"
+                                                            data-min="<?php echo (int)$c['min']; ?>"
+                                                            data-max="<?php echo (int)$c['max']; ?>"
+                                                            data-placeholder="<?php echo htmlspecialchars($c['placeholder']); ?>">
+                                                            <span class="c-flag"><?php echo $c['flag']; ?></span>
+                                                            <span class="c-name"><?php echo htmlspecialchars($c['name']); ?></span>
+                                                            <span class="c-dial"><?php echo htmlspecialchars($c['dial']); ?></span>
+                                                        </li>
+                                                    <?php endforeach; ?>
+                                                </ul>
+                                            </div>
+                                        </div>
+                                        <input type="tel" id="pepp_lead_phone" name="phone" class="pepp-form-control pepp-phone-input" placeholder="Enter your 10-digit WhatsApp number" required autocomplete="tel-national">
+                                    </div>
+                                    <div class="pepp-phone-hint" id="pepp-phone-hint">Enter your WhatsApp number without country code</div>
                                 </div>
                             <?php else: ?>
                                 <?php foreach ($eligibleAd['fields'] as $fld):
@@ -340,7 +383,39 @@ require_once __DIR__ . '/includes/header.php';
                                         <?php elseif ($fType === 'textarea'): ?>
                                             <textarea id="<?php echo $fId; ?>" name="<?php echo $fName; ?>" class="pepp-form-control" rows="3" placeholder="<?php echo $fLabel; ?>" <?php echo $isReq ? 'required' : ''; ?>></textarea>
                                         <?php elseif ($fType === 'tel' || $fType === 'phone'): ?>
-                                            <input type="tel" id="<?php echo $fId; ?>" name="<?php echo $fName; ?>" class="pepp-form-control" placeholder="10-digit mobile number" <?php echo $isReq ? 'required' : ''; ?>>
+                                            <div class="pepp-phone-field-wrapper">
+                                                <div class="pepp-country-select-dropdown" id="pepp-country-select-wrap">
+                                                    <input type="hidden" name="country_code" id="pepp_selected_country_code" value="+91">
+                                                    <button type="button" class="pepp-country-btn" id="pepp-country-toggle" aria-haspopup="listbox" aria-expanded="false" aria-label="Select Country Code">
+                                                        <span class="pepp-country-flag" id="pepp-country-flag">🇮🇳</span>
+                                                        <span class="pepp-country-code-text" id="pepp-country-dial">+91</span>
+                                                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>
+                                                    </button>
+                                                    <div class="pepp-country-menu" id="pepp-country-menu" role="listbox" style="display:none;">
+                                                        <div class="pepp-country-search-box">
+                                                            <input type="text" id="pepp-country-search" class="pepp-country-search-input" placeholder="Search country or code..." autocomplete="off">
+                                                        </div>
+                                                        <ul class="pepp-country-list" id="pepp-country-list">
+                                                            <?php foreach ($countryList as $c): ?>
+                                                                <li class="pepp-country-item <?php echo $c['dial'] === '+91' ? 'is-selected' : ''; ?>"
+                                                                    role="option"
+                                                                    data-dial="<?php echo htmlspecialchars($c['dial']); ?>"
+                                                                    data-code="<?php echo htmlspecialchars($c['code']); ?>"
+                                                                    data-name="<?php echo htmlspecialchars($c['name']); ?>"
+                                                                    data-flag="<?php echo htmlspecialchars($c['flag']); ?>"
+                                                                    data-min="<?php echo (int)$c['min']; ?>"
+                                                                    data-max="<?php echo (int)$c['max']; ?>"
+                                                                    data-placeholder="<?php echo htmlspecialchars($c['placeholder']); ?>">
+                                                                    <span class="c-flag"><?php echo $c['flag']; ?></span>
+                                                                    <span class="c-name"><?php echo htmlspecialchars($c['name']); ?></span>
+                                                                    <span class="c-dial"><?php echo htmlspecialchars($c['dial']); ?></span>
+                                                                </li>
+                                                            <?php endforeach; ?>
+                                                        </ul>
+                                                    </div>
+                                                </div>
+                                                <input type="tel" id="<?php echo $fId; ?>" name="<?php echo $fName; ?>" class="pepp-form-control pepp-phone-input" placeholder="Enter your 10-digit WhatsApp number" <?php echo $isReq ? 'required' : ''; ?> autocomplete="tel-national">
+                                            </div>
                                         <?php elseif ($fType === 'email'): ?>
                                             <input type="email" id="<?php echo $fId; ?>" name="<?php echo $fName; ?>" class="pepp-form-control" placeholder="yourname@example.com" <?php echo $isReq ? 'required' : ''; ?>>
                                         <?php elseif ($fType === 'number'): ?>
@@ -354,7 +429,7 @@ require_once __DIR__ . '/includes/header.php';
                         </div>
 
                         <div class="pepp-form-action">
-                            <button type="submit" class="btn-ad-submit" id="pepp-ad-submit-btn">
+                            <button type="submit" class="<?php echo $btnClass; ?>" id="pepp-ad-submit-btn" style="--ad-btn-bg: <?php echo $btnBg; ?>; --ad-btn-text: <?php echo $btnText; ?>;">
                                 <span><?php echo htmlspecialchars($eligibleAd['button_text'] ?: 'Submit Enquiry'); ?></span>
                                 <svg class="spinner" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="display:none;"><circle cx="12" cy="12" r="10" stroke-opacity="0.25"></circle><path d="M12 2a10 10 0 0 1 10 10" stroke-linecap="round"></path></svg>
                             </button>

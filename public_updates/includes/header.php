@@ -28,7 +28,7 @@ $isWaEnabled = isset($pdo) ? pepp_public_is_whatsapp_section_enabled($pdo) : tru
     <link href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:wght@400;500;600;700;800&display=swap" rel="stylesheet">
     
     <!-- Design System CSS -->
-    <link rel="stylesheet" href="/assets/css/style.css">
+    <link rel="stylesheet" href="/assets/css/style.css?v=<?php echo file_exists(__DIR__ . '/../assets/css/style.css') ? filemtime(__DIR__ . '/../assets/css/style.css') : '20261023'; ?>">
     
     <!-- SEO & Social Meta Tags -->
     <?php pepp_seo_render($pageSeo); ?>

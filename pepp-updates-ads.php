@@ -39,6 +39,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_ad'])) {
         $subheadline = trim($_POST['subheadline'] ?? '');
         $imageUrl = trim($_POST['image_url'] ?? '');
         $buttonText = trim($_POST['button_text'] ?? 'Get More Info');
+        $buttonBgColor = trim($_POST['button_bg_color'] ?? '#6D28D9');
+        $buttonTextColor = trim($_POST['button_text_color'] ?? '#FFFFFF');
+        $buttonEffect = trim($_POST['button_effect'] ?? 'solid');
         $targetAll = isset($_POST['target_all_posts']) && (int)$_POST['target_all_posts'] === 1 ? 1 : 0;
         $popupDelay = max(1, min(600, (int)($_POST['popup_delay_seconds'] ?? 15)));
         $autoConvert = isset($_POST['auto_convert_crm']) && (int)$_POST['auto_convert_crm'] === 1 ? 1 : 0;
@@ -47,55 +50,110 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_ad'])) {
         $status = in_array($statusRaw, ['draft', 'active', 'paused', 'archived'], true) ? $statusRaw : 'draft';
         $displayOrder = (int)($_POST['display_order'] ?? 0);
 
-        $selectedPosts = array_map('intval', $_POST['target_posts'] ?? []);
+        // Capture old banner path from database if editing an existing ad
+        $oldBannerPath = null;
+        if ($adId) {
+            try {
+                $stmtOldBanner = $pdo->prepare("SELECT image_url FROM updates_ads WHERE id = ?");
+                $stmtOldBanner->execute([$adId]);
+                $oldBannerPath = $stmtOldBanner->fetchColumn() ?: null;
+            } catch (Throwable $e) {
+                $oldBannerPath = null;
+            }
+        }
+        $currentBanner = $oldBannerPath ?: ($imageUrl ?: null);
+        $fileToDeleteOnSuccess = null;
+        $newUploadedFile = null;
 
-        // Parse custom fields (row-keyed for index integrity)
-        $fields = [];
-        $submittedFields = $_POST['fields'] ?? [];
-        if (is_array($submittedFields)) {
-            foreach ($submittedFields as $row) {
-                if (!is_array($row)) continue;
-                $label = trim($row['label'] ?? '');
-                if ($label === '') continue;
+        // Handle banner removal request (defer physical deletion until after database save succeeds)
+        if (!empty($_POST['remove_banner'])) {
+            if ($currentBanner && strpos($currentBanner, 'uploads/updates/banners/') === 0) {
+                $fileToDeleteOnSuccess = $currentBanner;
+            }
+            $imageUrl = '';
+        }
 
-                $name = trim($row['name'] ?? '');
-                $type = trim($row['type'] ?? 'text');
-                $req  = !empty($row['required']) ? 1 : 0;
-                $opts = trim($row['options'] ?? '');
-
-                $fields[] = [
-                    'field_label'   => $label,
-                    'field_name'    => $name,
-                    'field_type'    => $type,
-                    'is_required'   => $req,
-                    'field_options' => $opts,
-                    'sort_order'    => count($fields)
-                ];
+        // Handle optional banner file upload
+        $hasUploadError = false;
+        if (!empty($_FILES['ad_banner']['name'])) {
+            // Upload new file without deleting previous banner
+            $uploadRes = pepp_updates_upload_banner($_FILES['ad_banner']);
+            if ($uploadRes['success']) {
+                $newUploadedFile = $uploadRes['path'];
+                $imageUrl = $newUploadedFile;
+                // If replacing an existing banner, mark old banner for deletion ONLY after save confirms success
+                if ($currentBanner && $currentBanner !== $newUploadedFile && strpos($currentBanner, 'uploads/updates/banners/') === 0) {
+                    $fileToDeleteOnSuccess = $currentBanner;
+                }
+            } else {
+                $flash_error = $uploadRes['error'];
+                $hasUploadError = true;
+                // Preserve old banner and do not proceed to save
             }
         }
 
-        $adPayload = [
-            'id'                  => $adId,
-            'title'               => $title,
-            'slug'                => $slug,
-            'headline'            => $headline,
-            'subheadline'         => $subheadline,
-            'image_url'           => $imageUrl,
-            'button_text'         => $buttonText,
-            'target_all_posts'    => $targetAll,
-            'popup_delay_seconds' => $popupDelay,
-            'auto_convert_crm'    => $autoConvert,
-            'target_course_id'    => $targetCourseId,
-            'status'              => $status,
-            'display_order'       => $displayOrder
-        ];
+        if (!$hasUploadError) {
+            $selectedPosts = array_map('intval', $_POST['target_posts'] ?? []);
 
-        $saveResult = pepp_updates_save_ad($pdo, $adPayload, $selectedPosts, $fields, $admin_username);
-        if ($saveResult['success']) {
-            $flash_success = $adId ? 'Ad updated successfully.' : 'New Ad created successfully.';
-            $action = 'list';
-        } else {
-            $flash_error = $saveResult['error'] ?? 'Failed to save ad.';
+            // Parse custom fields (row-keyed for index integrity)
+            $fields = [];
+            $submittedFields = $_POST['fields'] ?? [];
+            if (is_array($submittedFields)) {
+                foreach ($submittedFields as $row) {
+                    if (!is_array($row)) continue;
+                    $label = trim($row['label'] ?? '');
+                    if ($label === '') continue;
+
+                    $name = trim($row['name'] ?? '');
+                    $type = trim($row['type'] ?? 'text');
+                    $req  = !empty($row['required']) ? 1 : 0;
+                    $opts = trim($row['options'] ?? '');
+
+                    $fields[] = [
+                        'field_label'   => $label,
+                        'field_name'    => $name,
+                        'field_type'    => $type,
+                        'is_required'   => $req,
+                        'field_options' => $opts,
+                        'sort_order'    => count($fields)
+                    ];
+                }
+            }
+
+            $adPayload = [
+                'id'                  => $adId,
+                'title'               => $title,
+                'slug'                => $slug,
+                'headline'            => $headline,
+                'subheadline'         => $subheadline,
+                'image_url'           => $imageUrl,
+                'button_text'         => $buttonText,
+                'button_bg_color'     => $buttonBgColor,
+                'button_text_color'   => $buttonTextColor,
+                'button_effect'       => $buttonEffect,
+                'target_all_posts'    => $targetAll,
+                'popup_delay_seconds' => $popupDelay,
+                'auto_convert_crm'    => $autoConvert,
+                'target_course_id'    => $targetCourseId,
+                'status'              => $status,
+                'display_order'       => $displayOrder
+            ];
+
+            $saveResult = pepp_updates_save_ad($pdo, $adPayload, $selectedPosts, $fields, $admin_username);
+            if ($saveResult['success']) {
+                // Ad save succeeded! Now safely delete the old banner file from disk
+                if ($fileToDeleteOnSuccess) {
+                    pepp_updates_remove_banner_file($fileToDeleteOnSuccess);
+                }
+                $flash_success = $adId ? 'Ad updated successfully.' : 'New Ad created successfully.';
+                $action = 'list';
+            } else {
+                // Database save failed! Clean up the newly uploaded orphaned file, preserving old banner
+                if ($newUploadedFile) {
+                    pepp_updates_remove_banner_file($newUploadedFile);
+                }
+                $flash_error = $saveResult['error'] ?? 'Failed to save ad.';
+            }
         }
     }
 }
@@ -185,7 +243,7 @@ include 'includes/admin_nav.php';
             </div>
         </div>
 
-        <form method="POST" action="pepp-updates-ads.php" style="display: grid; grid-template-columns: 2fr 1fr; gap: 24px;">
+        <form method="POST" action="pepp-updates-ads.php" enctype="multipart/form-data" style="display: grid; grid-template-columns: 2fr 1fr; gap: 24px;">
             <?php echo csrf_field(); ?>
             <?php if ($editAd): ?>
                 <input type="hidden" name="id" value="<?php echo (int)$editAd['id']; ?>">
@@ -213,7 +271,7 @@ include 'includes/admin_nav.php';
                         </div>
                         <div>
                             <label style="font-weight: 600; display: block; margin-bottom: 6px;">Submit Button CTA Label <span style="color:red;">*</span></label>
-                            <input type="text" name="button_text" required value="<?php echo htmlspecialchars($editAd['button_text'] ?? 'Get More Info'); ?>" placeholder="e.g. Get Free Syllabus &amp; Guidance" style="width: 100%; padding: 9px 12px; border: 1px solid var(--border); border-radius: 6px;">
+                            <input type="text" name="button_text" id="ad_button_text_input" required value="<?php echo htmlspecialchars($editAd['button_text'] ?? 'Get More Info'); ?>" placeholder="e.g. Get Free Syllabus &amp; Guidance" style="width: 100%; padding: 9px 12px; border: 1px solid var(--border); border-radius: 6px;" oninput="updateBtnPreview()">
                         </div>
                     </div>
 
@@ -227,9 +285,105 @@ include 'includes/admin_nav.php';
                         <textarea name="subheadline" rows="3" placeholder="Brief bullet points or value proposition shown to students..." style="width: 100%; padding: 9px 12px; border: 1px solid var(--border); border-radius: 6px; font-family: inherit;"><?php echo htmlspecialchars($editAd['subheadline'] ?? ''); ?></textarea>
                     </div>
 
+                    <!-- Feature 2: Optional Ad Banner Upload (16:9 Aspect Ratio) -->
+                    <div style="margin-top: 16px; padding-top: 16px; border-top: 1px dashed var(--border);">
+                        <label style="font-weight: 600; display: block; margin-bottom: 6px;">
+                            <i class="fas fa-image" style="color: var(--primary);"></i> Ad Banner (Optional)
+                        </label>
+                        <div style="font-size: 0.82rem; color: var(--secondary); margin-bottom: 10px; line-height: 1.45;">
+                            Recommended: 16:9 aspect ratio (e.g. 1280 × 720 px or 1920 × 1080 px). Valid JPG, PNG or WebP images of any dimensions up to 5 MB supported. Leave blank if no banner is required.
+                        </div>
+
+                        <!-- Preserved current image path if editing -->
+                        <input type="hidden" name="image_url" id="ad_image_url" value="<?php echo htmlspecialchars($editAd['image_url'] ?? ''); ?>">
+
+                        <div style="display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap;">
+                            <div style="flex: 1; min-width: 250px;">
+                                <input type="file" name="ad_banner" id="ad_banner_input" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" style="width: 100%; padding: 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 0.85rem;" onchange="previewAdBanner(this)">
+                            </div>
+
+                            <?php if (!empty($editAd['image_url'])): ?>
+                                <div id="existing_banner_wrap" style="display: flex; align-items: center; gap: 12px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 8px 12px;">
+                                    <label style="font-size: 0.82rem; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; color: #dc2626; font-weight: 600;">
+                                        <input type="checkbox" name="remove_banner" value="1" onchange="toggleRemoveBanner(this)">
+                                        <i class="fas fa-trash-can"></i> Remove Current Banner
+                                    </label>
+                                </div>
+                            <?php endif; ?>
+                        </div>
+
+                        <!-- Banner Preview Box -->
+                        <div id="banner_preview_box" style="margin-top: 14px; max-width: 480px; aspect-ratio: 16 / 9; background: #0f172a; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); display: <?php echo !empty($editAd['image_url']) ? 'block' : 'none'; ?>; position: relative;">
+                            <img id="banner_preview_img" src="<?php echo htmlspecialchars($editAd['image_url'] ?? ''); ?>" alt="Ad Banner Preview" style="width: 100%; height: 100%; object-fit: contain; display: block;" onerror="var b=document.getElementById('banner_preview_box'); if(b){ b.style.display='none'; }">
+                            <div style="position: absolute; bottom: 6px; right: 8px; background: rgba(0,0,0,0.65); color: #fff; font-size: 0.72rem; padding: 2px 6px; border-radius: 4px;">
+                                Banner Preview
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Feature 3: Submit Button Styling & Effects Panel -->
+                <div class="panel" style="background: var(--card-bg, #fff); border: 1px solid var(--border, #e2e8f0); border-radius: 10px; padding: 20px;">
+                    <h3 style="font-size: 1.1rem; font-weight: 700; margin-bottom: 16px; color: var(--foreground); border-bottom: 1px solid var(--border); padding-bottom: 10px;">
+                        <i class="fas fa-wand-magic-sparkles" style="color: var(--primary);"></i> Submit CTA Button Design
+                    </h3>
+
+                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px;">
+                        <!-- Button Background Color -->
+                        <div>
+                            <label style="font-weight: 600; display: block; margin-bottom: 6px;">Button Background Colour</label>
+                            <div style="display: flex; align-items: center; gap: 8px;">
+                                <input type="color" id="btn_bg_picker" value="<?php echo htmlspecialchars($editAd['button_bg_color'] ?? '#6D28D9'); ?>" style="width: 44px; height: 38px; padding: 2px; border: 1px solid var(--border); border-radius: 6px; cursor: pointer;" oninput="syncColorInput('btn_bg_picker', 'btn_bg_hex')">
+                                <input type="text" name="button_bg_color" id="btn_bg_hex" value="<?php echo htmlspecialchars($editAd['button_bg_color'] ?? '#6D28D9'); ?>" pattern="^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$" style="flex: 1; padding: 9px 12px; border: 1px solid var(--border); border-radius: 6px; font-family: monospace;" oninput="syncColorPicker('btn_bg_hex', 'btn_bg_picker')">
+                            </div>
+                            <div class="help" style="font-size: 0.78rem; color: var(--secondary); margin-top: 4px;">Primary CTA background (e.g. #6D28D9 or #4F46E5).</div>
+                        </div>
+
+                        <!-- Button Text Color -->
+                        <div>
+                            <label style="font-weight: 600; display: block; margin-bottom: 6px;">Button Text Colour</label>
+                            <div style="display: flex; align-items: center; gap: 8px;">
+                                <input type="color" id="btn_text_picker" value="<?php echo htmlspecialchars($editAd['button_text_color'] ?? '#FFFFFF'); ?>" style="width: 44px; height: 38px; padding: 2px; border: 1px solid var(--border); border-radius: 6px; cursor: pointer;" oninput="syncColorInput('btn_text_picker', 'btn_text_hex')">
+                                <input type="text" name="button_text_color" id="btn_text_hex" value="<?php echo htmlspecialchars($editAd['button_text_color'] ?? '#FFFFFF'); ?>" pattern="^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$" style="flex: 1; padding: 9px 12px; border: 1px solid var(--border); border-radius: 6px; font-family: monospace;" oninput="syncColorPicker('btn_text_hex', 'btn_text_picker')">
+                            </div>
+                            <div class="help" style="font-size: 0.78rem; color: var(--secondary); margin-top: 4px;">Contrasting label text color (default #FFFFFF).</div>
+                        </div>
+                    </div>
+
+                    <!-- Button Effect Selection -->
+                    <div style="margin-bottom: 16px;">
+                        <label style="font-weight: 600; display: block; margin-bottom: 8px;">Button Visual Effect</label>
+                        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+                            <label style="display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border: 1.5px solid var(--border); border-radius: 8px; cursor: pointer; background: #fff;" id="effect_label_solid">
+                                <input type="radio" name="button_effect" value="solid" <?php echo (($editAd['button_effect'] ?? 'solid') === 'solid') ? 'checked' : ''; ?> style="margin-top: 3px;" onchange="updateBtnPreview()">
+                                <div>
+                                    <div style="font-weight: 700; font-size: 0.9rem; color: var(--foreground);">Solid</div>
+                                    <div style="font-size: 0.78rem; color: var(--secondary); margin-top: 2px;">Clean, polished solid background color with standard contrast and hover state.</div>
+                                </div>
+                            </label>
+
+                            <label style="display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border: 1.5px solid var(--border); border-radius: 8px; cursor: pointer; background: #fff;" id="effect_label_glass">
+                                <input type="radio" name="button_effect" value="glassmorphism" <?php echo (($editAd['button_effect'] ?? 'solid') === 'glassmorphism') ? 'checked' : ''; ?> style="margin-top: 3px;" onchange="updateBtnPreview()">
+                                <div>
+                                    <div style="font-weight: 700; font-size: 0.9rem; color: var(--foreground);">Glassmorphism Animated</div>
+                                    <div style="font-size: 0.78rem; color: var(--secondary); margin-top: 2px;">Translucent glass effect with backdrop blur, subtle border shine, and restrained sweep highlight.</div>
+                                </div>
+                            </label>
+                        </div>
+                    </div>
+
+                    <!-- Live Button Preview -->
                     <div>
-                        <label style="font-weight: 600; display: block; margin-bottom: 6px;">Promotional Banner Image URL (Optional)</label>
-                        <input type="url" name="image_url" value="<?php echo htmlspecialchars($editAd['image_url'] ?? ''); ?>" placeholder="https://updates.pepplearning.in/assets/... or relative path" style="width: 100%; padding: 9px 12px; border: 1px solid var(--border); border-radius: 6px;">
+                        <label style="font-weight: 600; display: block; margin-bottom: 8px;">
+                            <i class="fas fa-eye" style="color: var(--primary);"></i> Live CTA Button Preview
+                        </label>
+                        <div style="background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%); padding: 24px; border-radius: 8px; text-align: center; border: 1px solid #334155; position: relative; overflow: hidden;">
+                            <div style="max-width: 320px; margin: 0 auto;">
+                                <button type="button" id="preview_ad_btn" style="width: 100%; padding: 12px 20px; font-size: 0.96rem; font-weight: 700; border-radius: 8px; cursor: default; transition: all 0.2s ease;">
+                                    <span id="preview_btn_label"><?php echo htmlspecialchars($editAd['button_text'] ?? 'Get More Info'); ?></span>
+                                </button>
+                            </div>
+                        </div>
                     </div>
                 </div>
 
@@ -470,6 +624,96 @@ include 'includes/admin_nav.php';
             `;
             container.appendChild(row);
             fieldCounter++;
+        }
+
+        function previewAdBanner(input) {
+            if (input.files && input.files[0]) {
+                const file = input.files[0];
+                const validTypes = ['image/jpeg', 'image/png', 'image/webp'];
+                if (!validTypes.includes(file.type)) {
+                    alert('Please select a valid image file (JPG, PNG, or WebP).');
+                    input.value = '';
+                    return;
+                }
+                if (file.size > 5 * 1024 * 1024) {
+                    alert('Image file exceeds the 5 MB size limit.');
+                    input.value = '';
+                    return;
+                }
+                const reader = new FileReader();
+                reader.onload = function(e) {
+                    const img = document.getElementById('banner_preview_img');
+                    const box = document.getElementById('banner_preview_box');
+                    if (img && box) {
+                        img.src = e.target.result;
+                        box.style.display = 'block';
+                        box.style.opacity = '1';
+                    }
+                };
+                reader.readAsDataURL(file);
+            }
+        }
+
+        function toggleRemoveBanner(chk) {
+            const box = document.getElementById('banner_preview_box');
+            if (box) {
+                box.style.opacity = chk.checked ? '0.25' : '1';
+            }
+        }
+
+        function syncColorInput(pickerId, hexId) {
+            const picker = document.getElementById(pickerId);
+            const hex = document.getElementById(hexId);
+            if (picker && hex) {
+                hex.value = picker.value.toUpperCase();
+                updateBtnPreview();
+            }
+        }
+
+        function syncColorPicker(hexId, pickerId) {
+            const hex = document.getElementById(hexId);
+            const picker = document.getElementById(pickerId);
+            if (hex && picker && /^#[0-9a-fA-F]{6}$/i.test(hex.value.trim())) {
+                picker.value = hex.value.trim();
+                updateBtnPreview();
+            }
+        }
+
+        function updateBtnPreview() {
+            const btn = document.getElementById('preview_ad_btn');
+            const labelSpan = document.getElementById('preview_btn_label');
+            const textInput = document.getElementById('ad_button_text_input');
+            const bgHex = (document.getElementById('btn_bg_hex')?.value || '#6D28D9').trim();
+            const textHex = (document.getElementById('btn_text_hex')?.value || '#FFFFFF').trim();
+            const effect = document.querySelector('input[name="button_effect"]:checked')?.value || 'solid';
+
+            if (labelSpan && textInput) {
+                labelSpan.textContent = textInput.value || 'Get More Info';
+            }
+
+            if (btn) {
+                btn.style.color = textHex;
+                if (effect === 'glassmorphism') {
+                    btn.style.background = 'linear-gradient(135deg, ' + bgHex + 'E6 0%, ' + bgHex + 'B3 100%)';
+                    btn.style.backdropFilter = 'blur(12px)';
+                    btn.style.webkitBackdropFilter = 'blur(12px)';
+                    btn.style.border = '1px solid rgba(255, 255, 255, 0.4)';
+                    btn.style.boxShadow = '0 8px 24px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.3)';
+                } else {
+                    btn.style.background = bgHex;
+                    btn.style.backdropFilter = 'none';
+                    btn.style.webkitBackdropFilter = 'none';
+                    btn.style.border = '1px solid transparent';
+                    btn.style.boxShadow = '0 4px 14px rgba(0, 0, 0, 0.25)';
+                }
+            }
+        }
+
+        // Initialize preview on page load
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', updateBtnPreview);
+        } else {
+            updateBtnPreview();
         }
         </script>
 

@@ -45,6 +45,27 @@ if (pepp_updates_tables_exist($pdo)) {
 }
 
 // ─────────────────────────────────────────────────────────────
+// DOCUMENT ATTACHMENT DELETION (Dedicated Action with CSRF)
+// ─────────────────────────────────────────────────────────────
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_POST['post_action']) && $_POST['post_action'] === 'delete_attachment')) {
+    if (!csrf_verify()) {
+        $flash_error = 'Invalid security token (CSRF). Please reload and try again.';
+    } else {
+        $del_att_id = !empty($_POST['attachment_id']) ? (int)$_POST['attachment_id'] : 0;
+        $del_post_id = !empty($_POST['post_id']) ? (int)$_POST['post_id'] : null;
+        if ($del_att_id > 0 && pepp_updates_delete_attachment($pdo, $del_att_id, $del_post_id)) {
+            $flash_success = 'Document attachment deleted successfully.';
+        } else {
+            $flash_error = 'Failed to delete document attachment.';
+        }
+        if ($del_post_id) {
+            header("Location: pepp-updates-posts.php?action=edit&id=" . $del_post_id);
+            exit;
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
 // POST SUBMISSIONS (Create / Edit)
 // ─────────────────────────────────────────────────────────────
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['post_action_submit'])) {
@@ -56,8 +77,37 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['post_action_submit'])
         $custom_slug = trim($_POST['slug'] ?? '');
         $short_desc = trim($_POST['short_description'] ?? '');
         $raw_full_desc = $_POST['full_description'] ?? '';
+        
+        // Custom Call To Action Button (Existing & Extended)
         $action_btn_text = trim($_POST['action_button_text'] ?? '');
         $action_btn_url = trim($_POST['action_button_url'] ?? '');
+        $action_btn_bg_color = pepp_updates_sanitize_hex_color($_POST['action_button_bg_color'] ?? '#6D28D9', '#6D28D9');
+        $action_btn_text_color = pepp_updates_sanitize_hex_color($_POST['action_button_text_color'] ?? '#FFFFFF', '#FFFFFF');
+        $action_btn_style = pepp_updates_sanitize_btn_style($_POST['action_button_style'] ?? 'solid');
+        $action_btn_shape = pepp_updates_sanitize_btn_shape($_POST['action_button_shape'] ?? 'rounded');
+        $action_btn_icon = pepp_updates_sanitize_btn_icon($_POST['action_button_icon'] ?? 'external-link');
+
+        // Phone / Call Button
+        $call_btn_enabled = !empty($_POST['call_button_enabled']) ? 1 : 0;
+        $call_btn_label = trim($_POST['call_button_label'] ?? 'Call Now');
+        $call_btn_phone = trim($_POST['call_button_phone'] ?? '');
+        $call_btn_bg_color = pepp_updates_sanitize_hex_color($_POST['call_button_bg_color'] ?? '#10B981', '#10B981');
+        $call_btn_text_color = pepp_updates_sanitize_hex_color($_POST['call_button_text_color'] ?? '#FFFFFF', '#FFFFFF');
+        $call_btn_style = pepp_updates_sanitize_btn_style($_POST['call_button_style'] ?? 'solid');
+        $call_btn_shape = pepp_updates_sanitize_btn_shape($_POST['call_button_shape'] ?? 'rounded');
+        $call_btn_icon = pepp_updates_sanitize_btn_icon($_POST['call_button_icon'] ?? 'phone');
+
+        // Email Button
+        $email_btn_enabled = !empty($_POST['email_button_enabled']) ? 1 : 0;
+        $email_btn_label = trim($_POST['email_button_label'] ?? 'Email Us');
+        $email_btn_address = trim($_POST['email_button_address'] ?? '');
+        $email_btn_subject = trim($_POST['email_button_subject'] ?? '');
+        $email_btn_bg_color = pepp_updates_sanitize_hex_color($_POST['email_button_bg_color'] ?? '#3B82F6', '#3B82F6');
+        $email_btn_text_color = pepp_updates_sanitize_hex_color($_POST['email_button_text_color'] ?? '#FFFFFF', '#FFFFFF');
+        $email_btn_style = pepp_updates_sanitize_btn_style($_POST['email_button_style'] ?? 'solid');
+        $email_btn_shape = pepp_updates_sanitize_btn_shape($_POST['email_button_shape'] ?? 'rounded');
+        $email_btn_icon = pepp_updates_sanitize_btn_icon($_POST['email_button_icon'] ?? 'envelope');
+
         $publish_at = !empty($_POST['publish_at']) ? date('Y-m-d H:i:s', strtotime($_POST['publish_at'])) : null;
         $expires_at = !empty($_POST['expires_at']) ? date('Y-m-d H:i:s', strtotime($_POST['expires_at'])) : null;
         $submit_type = $_POST['submit_type'] ?? 'draft'; // 'draft' or 'publish'
@@ -85,8 +135,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['post_action_submit'])
         // Validations
         if ($title === '') {
             $flash_error = 'Title is required.';
-        } elseif (!empty($action_btn_url) && !filter_var($action_btn_url, FILTER_VALIDATE_URL) && strpos($action_btn_url, '/') !== 0) {
-            $flash_error = 'Action button URL must be a valid HTTP/HTTPS link or absolute path.';
+        } elseif (!empty($action_btn_url) && pepp_updates_get_safe_cta_url($action_btn_url) === null) {
+            $flash_error = 'Action button URL must be a valid HTTP/HTTPS link or approved relative path.';
+        } elseif ($call_btn_phone !== '' && pepp_updates_normalize_phone($call_btn_phone) === null) {
+            $flash_error = 'Please enter a valid phone number with 5 to 20 digits (e.g. +91 98765 43210).';
+        } elseif ($email_btn_address !== '' && !filter_var($email_btn_address, FILTER_VALIDATE_EMAIL)) {
+            $flash_error = 'Please enter a valid email address.';
         } elseif ($publish_at && $expires_at && strtotime($expires_at) <= strtotime($publish_at)) {
             $flash_error = 'Expiry date must be after the publish date.';
         } else {
@@ -108,12 +162,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['post_action_submit'])
             }
 
             if (empty($flash_error)) {
+                // Tracking arrays for transactional file cleanup
+                $orphans_to_cleanup = [];
+                $old_files_to_delete = [];
+
                 try {
                     $pdo->beginTransaction();
 
+                    $has_action_cols = pepp_updates_column_exists($pdo, 'updates_posts', 'call_button_enabled');
+
                     if ($post_id) {
                         // Updating existing post
-                        // Determine slug: if custom slug changed, generate safe unique; otherwise keep existing
                         $stmt_curr = $pdo->prepare("SELECT slug FROM updates_posts WHERE id = ?");
                         $stmt_curr->execute([$post_id]);
                         $curr_slug = $stmt_curr->fetchColumn();
@@ -123,36 +182,114 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['post_action_submit'])
                             $slug_to_use = pepp_updates_generate_slug($pdo, 'updates_posts', $custom_slug, $post_id);
                         }
 
-                        $stmt_up = $pdo->prepare("
-                            UPDATE updates_posts SET
-                                title = ?,
-                                slug = ?,
-                                short_description = ?,
-                                full_description = ?,
-                                banner_image = ?,
-                                action_button_text = ?,
-                                action_button_url = ?,
-                                status = ?,
-                                publish_at = ?,
-                                expires_at = ?,
-                                updated_by = ?,
-                                updated_at = NOW()
-                            WHERE id = ?
-                        ");
-                        $stmt_up->execute([
-                            $title,
-                            $slug_to_use,
-                            $short_desc ?: null,
-                            $clean_full_desc,
-                            $banner_path,
-                            $action_btn_text ?: null,
-                            $action_btn_url ?: null,
-                            $status,
-                            $publish_at,
-                            $expires_at,
-                            $admin_username,
-                            $post_id
-                        ]);
+                        if ($has_action_cols) {
+                            $stmt_up = $pdo->prepare("
+                                UPDATE updates_posts SET
+                                    title = ?,
+                                    slug = ?,
+                                    short_description = ?,
+                                    full_description = ?,
+                                    banner_image = ?,
+                                    action_button_text = ?,
+                                    action_button_url = ?,
+                                    action_button_bg_color = ?,
+                                    action_button_text_color = ?,
+                                    action_button_style = ?,
+                                    action_button_shape = ?,
+                                    action_button_icon = ?,
+                                    call_button_enabled = ?,
+                                    call_button_label = ?,
+                                    call_button_phone = ?,
+                                    call_button_bg_color = ?,
+                                    call_button_text_color = ?,
+                                    call_button_style = ?,
+                                    call_button_shape = ?,
+                                    call_button_icon = ?,
+                                    email_button_enabled = ?,
+                                    email_button_label = ?,
+                                    email_button_address = ?,
+                                    email_button_subject = ?,
+                                    email_button_bg_color = ?,
+                                    email_button_text_color = ?,
+                                    email_button_style = ?,
+                                    email_button_shape = ?,
+                                    email_button_icon = ?,
+                                    status = ?,
+                                    publish_at = ?,
+                                    expires_at = ?,
+                                    updated_by = ?,
+                                    updated_at = NOW()
+                                WHERE id = ?
+                            ");
+                            $stmt_up->execute([
+                                $title,
+                                $slug_to_use,
+                                $short_desc ?: null,
+                                $clean_full_desc,
+                                $banner_path,
+                                $action_btn_text ?: null,
+                                $action_btn_url ?: null,
+                                $action_btn_bg_color,
+                                $action_btn_text_color,
+                                $action_btn_style,
+                                $action_btn_shape,
+                                $action_btn_icon,
+                                $call_btn_enabled,
+                                $call_btn_label ?: 'Call Now',
+                                $call_btn_phone ?: null,
+                                $call_btn_bg_color,
+                                $call_btn_text_color,
+                                $call_btn_style,
+                                $call_btn_shape,
+                                $call_btn_icon,
+                                $email_btn_enabled,
+                                $email_btn_label ?: 'Email Us',
+                                $email_btn_address ?: null,
+                                $email_btn_subject ?: null,
+                                $email_btn_bg_color,
+                                $email_btn_text_color,
+                                $email_btn_style,
+                                $email_btn_shape,
+                                $email_btn_icon,
+                                $status,
+                                $publish_at,
+                                $expires_at,
+                                $admin_username,
+                                $post_id
+                            ]);
+                        } else {
+                            // Fallback for environments prior to Migration 68
+                            $stmt_up = $pdo->prepare("
+                                UPDATE updates_posts SET
+                                    title = ?,
+                                    slug = ?,
+                                    short_description = ?,
+                                    full_description = ?,
+                                    banner_image = ?,
+                                    action_button_text = ?,
+                                    action_button_url = ?,
+                                    status = ?,
+                                    publish_at = ?,
+                                    expires_at = ?,
+                                    updated_by = ?,
+                                    updated_at = NOW()
+                                WHERE id = ?
+                            ");
+                            $stmt_up->execute([
+                                $title,
+                                $slug_to_use,
+                                $short_desc ?: null,
+                                $clean_full_desc,
+                                $banner_path,
+                                $action_btn_text ?: null,
+                                $action_btn_url ?: null,
+                                $status,
+                                $publish_at,
+                                $expires_at,
+                                $admin_username,
+                                $post_id
+                            ]);
+                        }
 
                         $saved_post_id = $post_id;
                         $flash_success = 'Update post #' . $post_id . ' saved successfully.';
@@ -161,31 +298,94 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['post_action_submit'])
                         $slug_text = ($custom_slug !== '') ? $custom_slug : $title;
                         $new_slug = pepp_updates_generate_slug($pdo, 'updates_posts', $slug_text);
 
-                        $stmt_ins = $pdo->prepare("
-                            INSERT INTO updates_posts (
-                                title, slug, short_description, full_description,
-                                banner_image, action_button_text, action_button_url,
-                                status, publish_at, expires_at, created_by, updated_by, created_at, updated_at
-                            ) VALUES (
-                                ?, ?, ?, ?,
-                                ?, ?, ?,
-                                ?, ?, ?, ?, ?, NOW(), NOW()
-                            )
-                        ");
-                        $stmt_ins->execute([
-                            $title,
-                            $new_slug,
-                            $short_desc ?: null,
-                            $clean_full_desc,
-                            $banner_path,
-                            $action_btn_text ?: null,
-                            $action_btn_url ?: null,
-                            $status,
-                            $publish_at,
-                            $expires_at,
-                            $admin_username,
-                            $admin_username
-                        ]);
+                        if ($has_action_cols) {
+                            $stmt_ins = $pdo->prepare("
+                                INSERT INTO updates_posts (
+                                    title, slug, short_description, full_description,
+                                    banner_image,
+                                    action_button_text, action_button_url, action_button_bg_color,
+                                    action_button_text_color, action_button_style, action_button_shape, action_button_icon,
+                                    call_button_enabled, call_button_label, call_button_phone, call_button_bg_color,
+                                    call_button_text_color, call_button_style, call_button_shape, call_button_icon,
+                                    email_button_enabled, email_button_label, email_button_address, email_button_subject,
+                                    email_button_bg_color, email_button_text_color, email_button_style, email_button_shape, email_button_icon,
+                                    status, publish_at, expires_at, created_by, updated_by, created_at, updated_at
+                                ) VALUES (
+                                    ?, ?, ?, ?,
+                                    ?,
+                                    ?, ?, ?,
+                                    ?, ?, ?, ?,
+                                    ?, ?, ?, ?,
+                                    ?, ?, ?, ?,
+                                    ?, ?, ?, ?,
+                                    ?, ?, ?, ?, ?,
+                                    ?, ?, ?, ?, ?, NOW(), NOW()
+                                )
+                            ");
+                            $stmt_ins->execute([
+                                $title,
+                                $new_slug,
+                                $short_desc ?: null,
+                                $clean_full_desc,
+                                $banner_path,
+                                $action_btn_text ?: null,
+                                $action_btn_url ?: null,
+                                $action_btn_bg_color,
+                                $action_btn_text_color,
+                                $action_btn_style,
+                                $action_btn_shape,
+                                $action_btn_icon,
+                                $call_btn_enabled,
+                                $call_btn_label ?: 'Call Now',
+                                $call_btn_phone ?: null,
+                                $call_btn_bg_color,
+                                $call_btn_text_color,
+                                $call_btn_style,
+                                $call_btn_shape,
+                                $call_btn_icon,
+                                $email_btn_enabled,
+                                $email_btn_label ?: 'Email Us',
+                                $email_btn_address ?: null,
+                                $email_btn_subject ?: null,
+                                $email_btn_bg_color,
+                                $email_btn_text_color,
+                                $email_btn_style,
+                                $email_btn_shape,
+                                $email_btn_icon,
+                                $status,
+                                $publish_at,
+                                $expires_at,
+                                $admin_username,
+                                $admin_username
+                            ]);
+                        } else {
+                            // Fallback for environments prior to Migration 68
+                            $stmt_ins = $pdo->prepare("
+                                INSERT INTO updates_posts (
+                                    title, slug, short_description, full_description,
+                                    banner_image, action_button_text, action_button_url,
+                                    status, publish_at, expires_at, created_by, updated_by, created_at, updated_at
+                                ) VALUES (
+                                    ?, ?, ?, ?,
+                                    ?, ?, ?,
+                                    ?, ?, ?, ?, ?, NOW(), NOW()
+                                )
+                            ");
+                            $stmt_ins->execute([
+                                $title,
+                                $new_slug,
+                                $short_desc ?: null,
+                                $clean_full_desc,
+                                $banner_path,
+                                $action_btn_text ?: null,
+                                $action_btn_url ?: null,
+                                $status,
+                                $publish_at,
+                                $expires_at,
+                                $admin_username,
+                                $admin_username
+                            ]);
+                        }
 
                         $saved_post_id = (int)$pdo->lastInsertId();
                         $flash_success = 'New update post #' . $saved_post_id . ' created successfully (' . strtoupper($status) . ').';
@@ -201,7 +401,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['post_action_submit'])
                     }
 
                     // Sync Keywords Junction (updates_post_keywords)
-                    // Validate keyword belongs to selected categories
                     $pdo->prepare("DELETE FROM updates_post_keywords WHERE post_id = ?")->execute([$saved_post_id]);
                     if (!empty($selected_keywords) && !empty($selected_categories)) {
                         $placeholders = implode(',', array_fill(0, count($selected_categories), '?'));
@@ -220,11 +419,200 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['post_action_submit'])
                         }
                     }
 
+                    // Sync Document Attachments (Feature B)
+                    if (pepp_updates_table_exists($pdo, 'updates_post_attachments')) {
+                        // 1. Update existing attachments metadata and handle replacement uploads
+                        if (!empty($_POST['attachments']) && is_array($_POST['attachments'])) {
+                            foreach ($_POST['attachments'] as $att_id => $att_data) {
+                                $att_id = (int)$att_id;
+                                if ($att_id <= 0) continue;
+
+                                $stmt_cur_att = $pdo->prepare("SELECT * FROM updates_post_attachments WHERE id = ? AND post_id = ?");
+                                $stmt_cur_att->execute([$att_id, $saved_post_id]);
+                                $current_att = $stmt_cur_att->fetch(PDO::FETCH_ASSOC);
+                                if (!$current_att) continue;
+
+                                $att_title = trim($att_data['title'] ?? '');
+                                if ($att_title === '') {
+                                    $att_title = $current_att['title'];
+                                }
+                                $att_desc = trim($att_data['description'] ?? '');
+                                $att_download_label = trim($att_data['button_label'] ?? $att_data['download_label'] ?? 'Download');
+                                $att_bg_color = pepp_updates_sanitize_hex_color($att_data['button_bg_color'] ?? '#4338CA', '#4338CA');
+                                $att_text_color = pepp_updates_sanitize_hex_color($att_data['button_text_color'] ?? '#FFFFFF', '#FFFFFF');
+                                $att_style = pepp_updates_sanitize_btn_style($att_data['button_style'] ?? 'solid');
+                                $att_shape = pepp_updates_sanitize_btn_shape($att_data['button_shape'] ?? 'rounded');
+                                $att_icon = pepp_updates_sanitize_btn_icon($att_data['button_icon'] ?? $att_data['icon'] ?? 'download');
+                                $att_order = (int)($att_data['display_order'] ?? 0);
+                                $att_active = !empty($att_data['is_active']) ? 1 : 0;
+
+                                $new_file_path = $current_att['file_path'];
+                                $new_orig_name = $current_att['original_filename'];
+                                $new_storage_filename = $current_att['storage_filename'] ?? basename($current_att['file_path']);
+                                $new_mime_type = $current_att['mime_type'];
+                                $new_file_size = (int)$current_att['file_size'];
+                                $new_file_ext = $current_att['file_ext'] ?? pathinfo($current_att['original_filename'], PATHINFO_EXTENSION);
+
+                                if (!empty($_FILES['attachment_replace']['name'][$att_id]) && $_FILES['attachment_replace']['error'][$att_id] === UPLOAD_ERR_OK) {
+                                    $file_item = [
+                                        'name' => $_FILES['attachment_replace']['name'][$att_id],
+                                        'type' => $_FILES['attachment_replace']['type'][$att_id],
+                                        'tmp_name' => $_FILES['attachment_replace']['tmp_name'][$att_id],
+                                        'error' => $_FILES['attachment_replace']['error'][$att_id],
+                                        'size' => $_FILES['attachment_replace']['size'][$att_id],
+                                    ];
+                                    $upload_doc_res = pepp_updates_upload_document($file_item);
+                                    if ($upload_doc_res['success']) {
+                                        $new_file_path = $upload_doc_res['path'];
+                                        $new_orig_name = $upload_doc_res['original_name'];
+                                        $new_storage_filename = $upload_doc_res['storage_filename'];
+                                        $new_mime_type = $upload_doc_res['mime_type'];
+                                        $new_file_size = (int)$upload_doc_res['file_size'];
+                                        $new_file_ext = $upload_doc_res['file_ext'];
+
+                                        $orphans_to_cleanup[] = $new_file_path;
+                                        if (!empty($current_att['file_path'])) {
+                                            $old_files_to_delete[] = $current_att['file_path'];
+                                        }
+                                    } else {
+                                        throw new Exception("Replacement file upload failed for '{$current_att['title']}': " . $upload_doc_res['error']);
+                                    }
+                                }
+
+                                $stmt_att_up = $pdo->prepare("
+                                    UPDATE updates_post_attachments SET
+                                        title = ?,
+                                        description = ?,
+                                        original_filename = ?,
+                                        storage_filename = ?,
+                                        file_path = ?,
+                                        mime_type = ?,
+                                        file_size = ?,
+                                        file_ext = ?,
+                                        button_label = ?,
+                                        button_bg_color = ?,
+                                        button_text_color = ?,
+                                        button_style = ?,
+                                        button_shape = ?,
+                                        button_icon = ?,
+                                        display_order = ?,
+                                        is_active = ?,
+                                        updated_at = NOW()
+                                    WHERE id = ? AND post_id = ?
+                                ");
+                                $stmt_att_up->execute([
+                                    $att_title,
+                                    $att_desc ?: null,
+                                    $new_orig_name,
+                                    $new_storage_filename,
+                                    $new_file_path,
+                                    $new_mime_type,
+                                    $new_file_size,
+                                    $new_file_ext,
+                                    $att_download_label ?: 'Download',
+                                    $att_bg_color,
+                                    $att_text_color,
+                                    $att_style,
+                                    $att_shape,
+                                    $att_icon,
+                                    $att_order,
+                                    $att_active,
+                                    $att_id,
+                                    $saved_post_id
+                                ]);
+                            }
+                        }
+
+                        // 2. Process new attachments
+                        if (!empty($_FILES['new_attachments']['name']) && is_array($_FILES['new_attachments']['name'])) {
+                            $meta_list = $_POST['new_attachment_meta'] ?? [];
+                            foreach ($_FILES['new_attachments']['name'] as $idx => $orig_client_name) {
+                                if (empty($orig_client_name) || $_FILES['new_attachments']['error'][$idx] !== UPLOAD_ERR_OK) {
+                                    continue;
+                                }
+
+                                $file_item = [
+                                    'name' => $_FILES['new_attachments']['name'][$idx],
+                                    'type' => $_FILES['new_attachments']['type'][$idx],
+                                    'tmp_name' => $_FILES['new_attachments']['tmp_name'][$idx],
+                                    'error' => $_FILES['new_attachments']['error'][$idx],
+                                    'size' => $_FILES['new_attachments']['size'][$idx],
+                                ];
+
+                                $upload_doc_res = pepp_updates_upload_document($file_item);
+                                if (!$upload_doc_res['success']) {
+                                    throw new Exception("Document upload failed ({$orig_client_name}): " . $upload_doc_res['error']);
+                                }
+
+                                $doc_path = $upload_doc_res['path'];
+                                $orphans_to_cleanup[] = $doc_path;
+
+                                $meta = $meta_list[$idx] ?? [];
+                                $n_title = trim($meta['title'] ?? '');
+                                if ($n_title === '') {
+                                    $n_title = pathinfo($orig_client_name, PATHINFO_FILENAME);
+                                }
+                                $n_desc = trim($meta['description'] ?? '');
+                                $n_dl_label = trim($meta['button_label'] ?? $meta['download_label'] ?? 'Download');
+                                $n_bg_color = pepp_updates_sanitize_hex_color($meta['button_bg_color'] ?? '#4338CA', '#4338CA');
+                                $n_text_color = pepp_updates_sanitize_hex_color($meta['button_text_color'] ?? '#FFFFFF', '#FFFFFF');
+                                $n_style = pepp_updates_sanitize_btn_style($meta['button_style'] ?? 'solid');
+                                $n_shape = pepp_updates_sanitize_btn_shape($meta['button_shape'] ?? 'rounded');
+                                $n_icon = pepp_updates_sanitize_btn_icon($meta['button_icon'] ?? $meta['icon'] ?? 'download');
+                                $n_order = (int)($meta['display_order'] ?? 0);
+                                $n_active = isset($meta['is_active']) ? (int)$meta['is_active'] : 1;
+
+                                $stmt_att_ins = $pdo->prepare("
+                                    INSERT INTO updates_post_attachments (
+                                        post_id, title, description, original_filename, storage_filename, file_path,
+                                        mime_type, file_size, file_ext, button_label, button_bg_color,
+                                        button_text_color, button_style, button_shape, button_icon,
+                                        display_order, is_active, created_at, updated_at
+                                    ) VALUES (
+                                        ?, ?, ?, ?, ?, ?,
+                                        ?, ?, ?, ?, ?,
+                                        ?, ?, ?, ?,
+                                        ?, ?, NOW(), NOW()
+                                    )
+                                ");
+                                $stmt_att_ins->execute([
+                                    $saved_post_id,
+                                    $n_title,
+                                    $n_desc ?: null,
+                                    $upload_doc_res['original_name'],
+                                    $upload_doc_res['storage_filename'],
+                                    $doc_path,
+                                    $upload_doc_res['mime_type'],
+                                    (int)$upload_doc_res['file_size'],
+                                    $upload_doc_res['file_ext'],
+                                    $n_dl_label ?: 'Download',
+                                    $n_bg_color,
+                                    $n_text_color,
+                                    $n_style,
+                                    $n_shape,
+                                    $n_icon,
+                                    $n_order,
+                                    $n_active
+                                ]);
+                            }
+                        }
+                    }
+
                     $pdo->commit();
+
+                    // Safely remove superseded old files now that DB transaction succeeded
+                    foreach ($old_files_to_delete as $oldFile) {
+                        pepp_updates_remove_document_file($oldFile);
+                    }
+
                     $action = 'list';
                 } catch (Throwable $e) {
                     if ($pdo->inTransaction()) {
                         $pdo->rollBack();
+                    }
+                    // Clean up newly uploaded orphan files
+                    foreach ($orphans_to_cleanup as $orphan) {
+                        pepp_updates_remove_document_file($orphan);
                     }
                     error_log('Post save error: ' . $e->getMessage());
                     $flash_error = 'Database error while saving post: ' . $e->getMessage();
@@ -525,6 +913,7 @@ if ($action === 'ai_generate_description') {
 $edit_post = null;
 $edit_category_ids = [];
 $edit_keyword_ids = [];
+$edit_attachments = [];
 
 if ($action === 'edit' && !empty($_GET['id'])) {
     $edit_id = (int)$_GET['id'];
@@ -541,6 +930,10 @@ if ($action === 'edit' && !empty($_GET['id'])) {
             $stmt_ek = $pdo->prepare("SELECT keyword_id FROM updates_post_keywords WHERE post_id = ?");
             $stmt_ek->execute([$edit_id]);
             $edit_keyword_ids = $stmt_ek->fetchAll(PDO::FETCH_COLUMN);
+
+            if (pepp_updates_table_exists($pdo, 'updates_post_attachments')) {
+                $edit_attachments = pepp_updates_get_post_attachments($pdo, $edit_id, false);
+            }
         } else {
             $flash_error = 'Post not found.';
             $action = 'list';
@@ -1024,25 +1417,509 @@ include 'includes/admin_nav.php';
                     </div>
                 </div>
 
-                <!-- Action Button -->
+                <!-- ─────────────────────────────────────────────────────────────
+                     FEATURE A: THREE INDEPENDENT ACTION BUTTONS (OPTIONAL)
+                     ───────────────────────────────────────────────────────────── -->
                 <div class="panel">
-                    <div class="panel-head">
-                        <div class="head-icon"><i class="fas fa-hand-pointer"></i></div>
-                        <h2>Call To Action Button (Optional)</h2>
+                    <div class="panel-head" style="justify-content: space-between;">
+                        <div style="display: flex; align-items: center; gap: 10px;">
+                            <div class="head-icon"><i class="fas fa-bullhorn"></i></div>
+                            <div>
+                                <h2 style="margin: 0; font-size: 1.05rem;">Action Buttons (Optional)</h2>
+                                <div style="font-size: 0.78rem; color: var(--secondary); margin-top: 2px;">
+                                    Configure up to three independent action buttons (Call, Email, and Custom CTA). Public page displays only fully valid, enabled buttons.
+                                </div>
+                            </div>
+                        </div>
                     </div>
                     <div class="panel-body">
-                        <div class="form-grid">
-                            <div class="field">
-                                <label>Action Button Text</label>
-                                <input type="text" name="action_button_text" 
-                                       value="<?php echo htmlspecialchars($edit_post['action_button_text'] ?? ''); ?>" 
-                                       placeholder="e.g. Apply Online / Download Notification">
+                        <!-- Live Buttons Preview Bar -->
+                        <div style="background: var(--card, #ffffff); border: 1.5px dashed var(--border, #cbd5e1); border-radius: 10px; padding: 14px 18px; margin-bottom: 20px;">
+                            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;">
+                                <span style="font-size: 0.76rem; font-weight: 700; text-transform: uppercase; color: var(--secondary); display: flex; align-items: center; gap: 6px;">
+                                    <i class="fas fa-eye"></i> Live Action Buttons Preview (Public Appearance)
+                                </span>
+                                <span style="font-size: 0.72rem; color: var(--muted-foreground);">Simulates desktop &amp; mobile responsive layout</span>
                             </div>
-                            <div class="field">
-                                <label>Action Button URL</label>
-                                <input type="text" name="action_button_url" 
-                                       value="<?php echo htmlspecialchars($edit_post['action_button_url'] ?? ''); ?>" 
-                                       placeholder="https://example.com/apply">
+                            <div id="liveButtonsPreviewBar" style="display: flex; flex-wrap: wrap; gap: 10px; align-items: center; min-height: 40px; padding: 4px 0;">
+                                <!-- Dynamically populated by JS updateLiveButtonsPreview() -->
+                            </div>
+                        </div>
+
+                        <!-- 1. Phone / Call Button Subcard -->
+                        <div class="action-btn-subcard" style="border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; margin-bottom: 16px; background: var(--card);">
+                            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 10px;">
+                                <div style="display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 0.95rem; color: var(--foreground);">
+                                    <span style="color: #10B981;"><i class="fas fa-phone"></i></span>
+                                    <span>1. Phone / Call Button</span>
+                                    <span class="badge green" style="font-size: 0.7rem;">tel: URL</span>
+                                </div>
+                                <label style="display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 0.85rem; font-weight: 600; color: var(--foreground);">
+                                    <input type="checkbox" name="call_button_enabled" id="call_button_enabled" value="1" 
+                                           <?php echo !empty($edit_post['call_button_enabled']) ? 'checked' : ''; ?> 
+                                           onchange="updateLiveButtonsPreview()">
+                                    <span>Enable Call Button</span>
+                                </label>
+                            </div>
+                            <div class="form-grid" style="grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 14px;">
+                                <div class="field">
+                                    <label>Button Label</label>
+                                    <input type="text" name="call_button_label" id="call_button_label" 
+                                           value="<?php echo htmlspecialchars($edit_post['call_button_label'] ?? 'Call Now'); ?>" 
+                                           placeholder="Call Now" oninput="updateLiveButtonsPreview()">
+                                </div>
+                                <div class="field">
+                                    <label>Phone Number (with Country Code)</label>
+                                    <input type="text" name="call_button_phone" id="call_button_phone" 
+                                           value="<?php echo htmlspecialchars($edit_post['call_button_phone'] ?? ''); ?>" 
+                                           placeholder="+91 98765 43210" oninput="updateLiveButtonsPreview()">
+                                    <div class="help">Safe tel: link. Normalized automatically without corrupting international format.</div>
+                                </div>
+                            </div>
+                            <div class="form-grid" style="grid-template-columns: 1fr 1fr 1fr 1fr 1fr; gap: 10px;">
+                                <div class="field">
+                                    <label>Background Color</label>
+                                    <div style="display: flex; align-items: center; gap: 6px;">
+                                        <input type="color" value="<?php echo htmlspecialchars($edit_post['call_button_bg_color'] ?? '#10B981'); ?>" 
+                                               onchange="syncColorInput(this, 'call_btn_bg_input')" 
+                                               style="width: 36px; height: 36px; padding: 2px; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; background: transparent;">
+                                        <input type="text" id="call_btn_bg_input" name="call_button_bg_color" 
+                                               value="<?php echo htmlspecialchars($edit_post['call_button_bg_color'] ?? '#10B981'); ?>" 
+                                               maxlength="7" pattern="^#[0-9A-Fa-f]{6}$" 
+                                               oninput="syncColorPicker(this); updateLiveButtonsPreview();" 
+                                               style="font-family: monospace; font-size: 0.82rem; padding: 6px 8px;">
+                                    </div>
+                                </div>
+                                <div class="field">
+                                    <label>Text Color</label>
+                                    <div style="display: flex; align-items: center; gap: 6px;">
+                                        <input type="color" value="<?php echo htmlspecialchars($edit_post['call_button_text_color'] ?? '#FFFFFF'); ?>" 
+                                               onchange="syncColorInput(this, 'call_btn_text_input')" 
+                                               style="width: 36px; height: 36px; padding: 2px; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; background: transparent;">
+                                        <input type="text" id="call_btn_text_input" name="call_button_text_color" 
+                                               value="<?php echo htmlspecialchars($edit_post['call_button_text_color'] ?? '#FFFFFF'); ?>" 
+                                               maxlength="7" pattern="^#[0-9A-Fa-f]{6}$" 
+                                               oninput="syncColorPicker(this); updateLiveButtonsPreview();" 
+                                               style="font-family: monospace; font-size: 0.82rem; padding: 6px 8px;">
+                                    </div>
+                                </div>
+                                <div class="field">
+                                    <label>Button Style</label>
+                                    <select name="call_button_style" id="call_button_style" onchange="updateLiveButtonsPreview()" style="font-size: 0.85rem; padding: 7px 10px;">
+                                        <?php $cb_style = $edit_post['call_button_style'] ?? 'solid'; ?>
+                                        <option value="solid" <?php echo $cb_style === 'solid' ? 'selected' : ''; ?>>Solid</option>
+                                        <option value="outline" <?php echo $cb_style === 'outline' ? 'selected' : ''; ?>>Outline</option>
+                                        <option value="soft" <?php echo $cb_style === 'soft' ? 'selected' : ''; ?>>Soft</option>
+                                        <option value="glass" <?php echo $cb_style === 'glass' ? 'selected' : ''; ?>>Glass</option>
+                                    </select>
+                                </div>
+                                <div class="field">
+                                    <label>Button Shape</label>
+                                    <select name="call_button_shape" id="call_button_shape" onchange="updateLiveButtonsPreview()" style="font-size: 0.85rem; padding: 7px 10px;">
+                                        <?php $cb_shape = $edit_post['call_button_shape'] ?? 'rounded'; ?>
+                                        <option value="rounded" <?php echo $cb_shape === 'rounded' ? 'selected' : ''; ?>>Rounded</option>
+                                        <option value="pill" <?php echo $cb_shape === 'pill' ? 'selected' : ''; ?>>Pill</option>
+                                        <option value="square" <?php echo $cb_shape === 'square' ? 'selected' : ''; ?>>Square</option>
+                                    </select>
+                                </div>
+                                <div class="field">
+                                    <label>Icon</label>
+                                    <select name="call_button_icon" id="call_button_icon" onchange="updateLiveButtonsPreview()" style="font-size: 0.85rem; padding: 7px 10px;">
+                                        <?php $cb_icon = $edit_post['call_button_icon'] ?? 'phone'; ?>
+                                        <option value="phone" <?php echo $cb_icon === 'phone' ? 'selected' : ''; ?>>Phone</option>
+                                        <option value="phone-call" <?php echo $cb_icon === 'phone-call' ? 'selected' : ''; ?>>Phone Call</option>
+                                        <option value="headset" <?php echo $cb_icon === 'headset' ? 'selected' : ''; ?>>Headset</option>
+                                        <option value="none" <?php echo $cb_icon === 'none' ? 'selected' : ''; ?>>None</option>
+                                    </select>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- 2. Email Button Subcard -->
+                        <div class="action-btn-subcard" style="border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; margin-bottom: 16px; background: var(--card);">
+                            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 10px;">
+                                <div style="display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 0.95rem; color: var(--foreground);">
+                                    <span style="color: #3B82F6;"><i class="fas fa-envelope"></i></span>
+                                    <span>2. Email Button</span>
+                                    <span class="badge blue" style="font-size: 0.7rem;">mailto: URL</span>
+                                </div>
+                                <label style="display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 0.85rem; font-weight: 600; color: var(--foreground);">
+                                    <input type="checkbox" name="email_button_enabled" id="email_button_enabled" value="1" 
+                                           <?php echo !empty($edit_post['email_button_enabled']) ? 'checked' : ''; ?> 
+                                           onchange="updateLiveButtonsPreview()">
+                                    <span>Enable Email Button</span>
+                                </label>
+                            </div>
+                            <div class="form-grid" style="grid-template-columns: 1fr 1.2fr 1fr; gap: 14px; margin-bottom: 14px;">
+                                <div class="field">
+                                    <label>Button Label</label>
+                                    <input type="text" name="email_button_label" id="email_button_label" 
+                                           value="<?php echo htmlspecialchars($edit_post['email_button_label'] ?? 'Email Us'); ?>" 
+                                           placeholder="Email Us" oninput="updateLiveButtonsPreview()">
+                                </div>
+                                <div class="field">
+                                    <label>Email Address</label>
+                                    <input type="email" name="email_button_address" id="email_button_address" 
+                                           value="<?php echo htmlspecialchars($edit_post['email_button_address'] ?? ''); ?>" 
+                                           placeholder="admissions@pepplearning.in" oninput="updateLiveButtonsPreview()">
+                                </div>
+                                <div class="field">
+                                    <label>Default Subject (Optional)</label>
+                                    <input type="text" name="email_button_subject" id="email_button_subject" 
+                                           value="<?php echo htmlspecialchars($edit_post['email_button_subject'] ?? ''); ?>" 
+                                           placeholder="Inquiry regarding update" oninput="updateLiveButtonsPreview()">
+                                    <div class="help">Safely URL-encoded with header-injection protection.</div>
+                                </div>
+                            </div>
+                            <div class="form-grid" style="grid-template-columns: 1fr 1fr 1fr 1fr 1fr; gap: 10px;">
+                                <div class="field">
+                                    <label>Background Color</label>
+                                    <div style="display: flex; align-items: center; gap: 6px;">
+                                        <input type="color" value="<?php echo htmlspecialchars($edit_post['email_button_bg_color'] ?? '#3B82F6'); ?>" 
+                                               onchange="syncColorInput(this, 'email_btn_bg_input')" 
+                                               style="width: 36px; height: 36px; padding: 2px; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; background: transparent;">
+                                        <input type="text" id="email_btn_bg_input" name="email_button_bg_color" 
+                                               value="<?php echo htmlspecialchars($edit_post['email_button_bg_color'] ?? '#3B82F6'); ?>" 
+                                               maxlength="7" pattern="^#[0-9A-Fa-f]{6}$" 
+                                               oninput="syncColorPicker(this); updateLiveButtonsPreview();" 
+                                               style="font-family: monospace; font-size: 0.82rem; padding: 6px 8px;">
+                                    </div>
+                                </div>
+                                <div class="field">
+                                    <label>Text Color</label>
+                                    <div style="display: flex; align-items: center; gap: 6px;">
+                                        <input type="color" value="<?php echo htmlspecialchars($edit_post['email_button_text_color'] ?? '#FFFFFF'); ?>" 
+                                               onchange="syncColorInput(this, 'email_btn_text_input')" 
+                                               style="width: 36px; height: 36px; padding: 2px; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; background: transparent;">
+                                        <input type="text" id="email_btn_text_input" name="email_button_text_color" 
+                                               value="<?php echo htmlspecialchars($edit_post['email_button_text_color'] ?? '#FFFFFF'); ?>" 
+                                               maxlength="7" pattern="^#[0-9A-Fa-f]{6}$" 
+                                               oninput="syncColorPicker(this); updateLiveButtonsPreview();" 
+                                               style="font-family: monospace; font-size: 0.82rem; padding: 6px 8px;">
+                                    </div>
+                                </div>
+                                <div class="field">
+                                    <label>Button Style</label>
+                                    <select name="email_button_style" id="email_button_style" onchange="updateLiveButtonsPreview()" style="font-size: 0.85rem; padding: 7px 10px;">
+                                        <?php $eb_style = $edit_post['email_button_style'] ?? 'solid'; ?>
+                                        <option value="solid" <?php echo $eb_style === 'solid' ? 'selected' : ''; ?>>Solid</option>
+                                        <option value="outline" <?php echo $eb_style === 'outline' ? 'selected' : ''; ?>>Outline</option>
+                                        <option value="soft" <?php echo $eb_style === 'soft' ? 'selected' : ''; ?>>Soft</option>
+                                        <option value="glass" <?php echo $eb_style === 'glass' ? 'selected' : ''; ?>>Glass</option>
+                                    </select>
+                                </div>
+                                <div class="field">
+                                    <label>Button Shape</label>
+                                    <select name="email_button_shape" id="email_button_shape" onchange="updateLiveButtonsPreview()" style="font-size: 0.85rem; padding: 7px 10px;">
+                                        <?php $eb_shape = $edit_post['email_button_shape'] ?? 'rounded'; ?>
+                                        <option value="rounded" <?php echo $eb_shape === 'rounded' ? 'selected' : ''; ?>>Rounded</option>
+                                        <option value="pill" <?php echo $eb_shape === 'pill' ? 'selected' : ''; ?>>Pill</option>
+                                        <option value="square" <?php echo $eb_shape === 'square' ? 'selected' : ''; ?>>Square</option>
+                                    </select>
+                                </div>
+                                <div class="field">
+                                    <label>Icon</label>
+                                    <select name="email_button_icon" id="email_button_icon" onchange="updateLiveButtonsPreview()" style="font-size: 0.85rem; padding: 7px 10px;">
+                                        <?php $eb_icon = $edit_post['email_button_icon'] ?? 'envelope'; ?>
+                                        <option value="envelope" <?php echo $eb_icon === 'envelope' ? 'selected' : ''; ?>>Envelope</option>
+                                        <option value="paper-plane" <?php echo $eb_icon === 'paper-plane' ? 'selected' : ''; ?>>Paper Plane</option>
+                                        <option value="none" <?php echo $eb_icon === 'none' ? 'selected' : ''; ?>>None</option>
+                                    </select>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- 3. Custom Call To Action Button (Existing & Extended) -->
+                        <div class="action-btn-subcard" style="border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; background: var(--card);">
+                            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 10px;">
+                                <div style="display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 0.95rem; color: var(--foreground);">
+                                    <span style="color: #6D28D9;"><i class="fas fa-hand-pointer"></i></span>
+                                    <span>3. Custom Call To Action Button</span>
+                                    <span class="badge purple" style="font-size: 0.7rem;">Existing &amp; Extended</span>
+                                </div>
+                                <span style="font-size: 0.75rem; color: var(--secondary);">Web URL / External Portal</span>
+                            </div>
+                            <div class="form-grid" style="grid-template-columns: 1fr 1.5fr; gap: 14px; margin-bottom: 14px;">
+                                <div class="field">
+                                    <label>Action Button Text</label>
+                                    <input type="text" name="action_button_text" id="action_button_text" 
+                                           value="<?php echo htmlspecialchars($edit_post['action_button_text'] ?? ''); ?>" 
+                                           placeholder="e.g. Apply Online / Official Portal" 
+                                           oninput="updateLiveButtonsPreview()">
+                                </div>
+                                <div class="field">
+                                    <label>Action Button URL</label>
+                                    <input type="text" name="action_button_url" id="action_button_url" 
+                                           value="<?php echo htmlspecialchars($edit_post['action_button_url'] ?? ''); ?>" 
+                                           placeholder="https://example.com/apply" 
+                                           oninput="updateLiveButtonsPreview()">
+                                    <div class="help">External link (https://) or internal relative path. Unsafe protocols (javascript:, data:) are strictly rejected.</div>
+                                </div>
+                            </div>
+                            <div class="form-grid" style="grid-template-columns: 1fr 1fr 1fr 1fr 1fr; gap: 10px;">
+                                <div class="field">
+                                    <label>Background Color</label>
+                                    <div style="display: flex; align-items: center; gap: 6px;">
+                                        <input type="color" value="<?php echo htmlspecialchars($edit_post['action_button_bg_color'] ?? '#6D28D9'); ?>" 
+                                               onchange="syncColorInput(this, 'action_btn_bg_input')" 
+                                               style="width: 36px; height: 36px; padding: 2px; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; background: transparent;">
+                                        <input type="text" id="action_btn_bg_input" name="action_button_bg_color" 
+                                               value="<?php echo htmlspecialchars($edit_post['action_button_bg_color'] ?? '#6D28D9'); ?>" 
+                                               maxlength="7" pattern="^#[0-9A-Fa-f]{6}$" 
+                                               oninput="syncColorPicker(this); updateLiveButtonsPreview();" 
+                                               style="font-family: monospace; font-size: 0.82rem; padding: 6px 8px;">
+                                    </div>
+                                </div>
+                                <div class="field">
+                                    <label>Text Color</label>
+                                    <div style="display: flex; align-items: center; gap: 6px;">
+                                        <input type="color" value="<?php echo htmlspecialchars($edit_post['action_button_text_color'] ?? '#FFFFFF'); ?>" 
+                                               onchange="syncColorInput(this, 'action_btn_text_input')" 
+                                               style="width: 36px; height: 36px; padding: 2px; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; background: transparent;">
+                                        <input type="text" id="action_btn_text_input" name="action_button_text_color" 
+                                               value="<?php echo htmlspecialchars($edit_post['action_button_text_color'] ?? '#FFFFFF'); ?>" 
+                                               maxlength="7" pattern="^#[0-9A-Fa-f]{6}$" 
+                                               oninput="syncColorPicker(this); updateLiveButtonsPreview();" 
+                                               style="font-family: monospace; font-size: 0.82rem; padding: 6px 8px;">
+                                    </div>
+                                </div>
+                                <div class="field">
+                                    <label>Button Style</label>
+                                    <select name="action_button_style" id="action_button_style" onchange="updateLiveButtonsPreview()" style="font-size: 0.85rem; padding: 7px 10px;">
+                                        <?php $ab_style = $edit_post['action_button_style'] ?? 'solid'; ?>
+                                        <option value="solid" <?php echo $ab_style === 'solid' ? 'selected' : ''; ?>>Solid</option>
+                                        <option value="outline" <?php echo $ab_style === 'outline' ? 'selected' : ''; ?>>Outline</option>
+                                        <option value="soft" <?php echo $ab_style === 'soft' ? 'selected' : ''; ?>>Soft</option>
+                                        <option value="glass" <?php echo $ab_style === 'glass' ? 'selected' : ''; ?>>Glass</option>
+                                    </select>
+                                </div>
+                                <div class="field">
+                                    <label>Button Shape</label>
+                                    <select name="action_button_shape" id="action_button_shape" onchange="updateLiveButtonsPreview()" style="font-size: 0.85rem; padding: 7px 10px;">
+                                        <?php $ab_shape = $edit_post['action_button_shape'] ?? 'rounded'; ?>
+                                        <option value="rounded" <?php echo $ab_shape === 'rounded' ? 'selected' : ''; ?>>Rounded</option>
+                                        <option value="pill" <?php echo $ab_shape === 'pill' ? 'selected' : ''; ?>>Pill</option>
+                                        <option value="square" <?php echo $ab_shape === 'square' ? 'selected' : ''; ?>>Square</option>
+                                    </select>
+                                </div>
+                                <div class="field">
+                                    <label>Icon</label>
+                                    <select name="action_button_icon" id="action_button_icon" onchange="updateLiveButtonsPreview()" style="font-size: 0.85rem; padding: 7px 10px;">
+                                        <?php $ab_icon = $edit_post['action_button_icon'] ?? 'external-link'; ?>
+                                        <option value="external-link" <?php echo $ab_icon === 'external-link' ? 'selected' : ''; ?>>External Link</option>
+                                        <option value="arrow-right" <?php echo $ab_icon === 'arrow-right' ? 'selected' : ''; ?>>Arrow Right</option>
+                                        <option value="globe" <?php echo $ab_icon === 'globe' ? 'selected' : ''; ?>>Globe</option>
+                                        <option value="hand-pointer" <?php echo $ab_icon === 'hand-pointer' ? 'selected' : ''; ?>>Hand Pointer</option>
+                                        <option value="none" <?php echo $ab_icon === 'none' ? 'selected' : ''; ?>>None</option>
+                                    </select>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- ─────────────────────────────────────────────────────────────
+                     FEATURE B: DOCUMENTS & DOWNLOAD ATTACHMENTS (OPTIONAL)
+                     ───────────────────────────────────────────────────────────── -->
+                <div class="panel">
+                    <div class="panel-head" style="justify-content: space-between;">
+                        <div style="display: flex; align-items: center; gap: 10px;">
+                            <div class="head-icon"><i class="fas fa-file-arrow-down"></i></div>
+                            <div>
+                                <h2 style="margin: 0; font-size: 1.05rem;">Documents &amp; Downloads (Optional)</h2>
+                                <div style="font-size: 0.78rem; color: var(--secondary); margin-top: 2px;">
+                                    Attach supporting documents (Prospectus, Syllabus, Official Circulars, Application Forms) for visitors.
+                                </div>
+                            </div>
+                        </div>
+                        <span class="badge <?php echo !empty($edit_attachments) ? 'green' : 'gray'; ?>">
+                            <?php echo count($edit_attachments); ?> Attached
+                        </span>
+                    </div>
+                    <div class="panel-body">
+                        <div class="help" style="margin-bottom: 16px; background: var(--surface); padding: 10px 14px; border-radius: 8px; border-left: 3px solid var(--accent); font-size: 0.82rem; line-height: 1.5;">
+                            <i class="fas fa-shield-halved" style="color: var(--accent); margin-right: 4px;"></i>
+                            <strong>Secure Document Handling:</strong> Allowed formats: <code>PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX</code> (Max 10 MB per file). All files undergo server-side MIME type inspection, randomized storage keys, path traversal rejection, and streaming downloads with <code>nosniff</code> protection.
+                        </div>
+
+                        <!-- Existing Attachments List -->
+                        <?php if (!empty($edit_attachments)): ?>
+                            <div style="margin-bottom: 20px;">
+                                <h3 style="font-size: 0.9rem; font-weight: 700; text-transform: uppercase; color: var(--secondary); margin-bottom: 12px; letter-spacing: 0.5px;">
+                                    Existing Attached Documents (<?php echo count($edit_attachments); ?>)
+                                </h3>
+                                <div style="display: flex; flex-direction: column; gap: 16px;">
+                                    <?php foreach ($edit_attachments as $att): ?>
+                                        <div class="doc-attachment-card" style="border: 1px solid var(--border); border-radius: 10px; padding: 16px; background: var(--card);">
+                                            <!-- Attachment Header -->
+                                            <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; border-bottom: 1px solid var(--border); padding-bottom: 10px;">
+                                                <div style="display: flex; align-items: center; gap: 10px;">
+                                                    <div style="width: 36px; height: 36px; border-radius: 8px; background: var(--surface); display: inline-flex; align-items: center; justify-content: center;">
+                                                        <?php 
+                                                        $ext = strtolower(pathinfo($att['original_filename'], PATHINFO_EXTENSION));
+                                                        echo pepp_updates_get_file_icon_svg($ext); 
+                                                        ?>
+                                                    </div>
+                                                    <div>
+                                                        <div style="font-weight: 600; font-size: 0.92rem; color: var(--foreground);">
+                                                            <?php echo htmlspecialchars($att['original_filename']); ?>
+                                                        </div>
+                                                        <div style="font-size: 0.75rem; color: var(--muted-foreground); display: flex; gap: 10px; align-items: center;">
+                                                            <span>Size: <strong><?php echo pepp_updates_format_filesize((int)$att['file_size']); ?></strong></span>
+                                                            <span>&bull;</span>
+                                                            <span>Type: <strong><?php echo strtoupper($ext); ?></strong></span>
+                                                            <span>&bull;</span>
+                                                            <span>Uploaded: <?php echo date('M j, Y', strtotime($att['created_at'])); ?></span>
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                                <div style="display: flex; align-items: center; gap: 8px;">
+                                                    <a href="download-document.php?id=<?php echo (int)$att['id']; ?>" target="_blank" class="btn btn-xs btn-outline" style="display: inline-flex; align-items: center; gap: 5px;" title="Test secure streaming download">
+                                                        <i class="fas fa-download"></i> Test Download
+                                                    </a>
+                                                    <button type="button" class="btn btn-xs btn-danger" 
+                                                            onclick="confirmDeleteAttachment(<?php echo (int)$att['id']; ?>, <?php echo (int)($edit_post['id'] ?? 0); ?>, '<?php echo htmlspecialchars(addslashes($att['title']), ENT_QUOTES); ?>')" 
+                                                            style="display: inline-flex; align-items: center; gap: 5px;">
+                                                        <i class="fas fa-trash"></i> Remove
+                                                    </button>
+                                                </div>
+                                            </div>
+
+                                            <!-- Metadata Edit Grid -->
+                                            <div class="form-grid" style="grid-template-columns: 1.5fr 2fr 1fr; gap: 12px; margin-bottom: 12px;">
+                                                <div class="field">
+                                                    <label>Document Title <span class="req">*</span></label>
+                                                    <input type="text" name="attachments[<?php echo $att['id']; ?>][title]" 
+                                                           value="<?php echo htmlspecialchars($att['title']); ?>" required 
+                                                           placeholder="e.g. Download Prospectus">
+                                                </div>
+                                                <div class="field">
+                                                    <label>Short Description (Optional)</label>
+                                                    <input type="text" name="attachments[<?php echo $att['id']; ?>][description]" 
+                                                           value="<?php echo htmlspecialchars($att['description'] ?? ''); ?>" 
+                                                           placeholder="Brief context e.g. Official syllabus and eligibility rules">
+                                                </div>
+                                                <div class="field">
+                                                    <label>Download Button Label</label>
+                                                    <input type="text" name="attachments[<?php echo $att['id']; ?>][button_label]" 
+                                                           value="<?php echo htmlspecialchars($att['button_label'] ?? $att['download_label'] ?? 'Download'); ?>" 
+                                                           placeholder="Download">
+                                                </div>
+                                            </div>
+
+                                            <div class="form-grid" style="grid-template-columns: 1fr 1fr 1fr 1fr 1fr 0.8fr 0.8fr; gap: 10px; margin-bottom: 12px;">
+                                                <div class="field">
+                                                    <label>Button BG</label>
+                                                    <div style="display: flex; align-items: center; gap: 4px;">
+                                                        <input type="color" value="<?php echo htmlspecialchars($att['button_bg_color'] ?? '#4338CA'); ?>" 
+                                                               onchange="syncColorInput(this, 'att_bg_<?php echo $att['id']; ?>')" 
+                                                               style="width: 32px; height: 32px; padding: 2px; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; background: transparent;">
+                                                        <input type="text" id="att_bg_<?php echo $att['id']; ?>" name="attachments[<?php echo $att['id']; ?>][button_bg_color]" 
+                                                               value="<?php echo htmlspecialchars($att['button_bg_color'] ?? '#4338CA'); ?>" 
+                                                               maxlength="7" pattern="^#[0-9A-Fa-f]{6}$" 
+                                                               oninput="syncColorPicker(this)" 
+                                                               style="font-family: monospace; font-size: 0.78rem; padding: 5px 6px;">
+                                                    </div>
+                                                </div>
+                                                <div class="field">
+                                                    <label>Button Text</label>
+                                                    <div style="display: flex; align-items: center; gap: 4px;">
+                                                        <input type="color" value="<?php echo htmlspecialchars($att['button_text_color'] ?? '#FFFFFF'); ?>" 
+                                                               onchange="syncColorInput(this, 'att_txt_<?php echo $att['id']; ?>')" 
+                                                               style="width: 32px; height: 32px; padding: 2px; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; background: transparent;">
+                                                        <input type="text" id="att_txt_<?php echo $att['id']; ?>" name="attachments[<?php echo $att['id']; ?>][button_text_color]" 
+                                                               value="<?php echo htmlspecialchars($att['button_text_color'] ?? '#FFFFFF'); ?>" 
+                                                               maxlength="7" pattern="^#[0-9A-Fa-f]{6}$" 
+                                                               oninput="syncColorPicker(this)" 
+                                                               style="font-family: monospace; font-size: 0.78rem; padding: 5px 6px;">
+                                                    </div>
+                                                </div>
+                                                <div class="field">
+                                                    <label>Style</label>
+                                                    <select name="attachments[<?php echo $att['id']; ?>][button_style]" style="font-size: 0.82rem; padding: 6px 8px;">
+                                                        <?php $as = $att['button_style'] ?? 'solid'; ?>
+                                                        <option value="solid" <?php echo $as === 'solid' ? 'selected' : ''; ?>>Solid</option>
+                                                        <option value="outline" <?php echo $as === 'outline' ? 'selected' : ''; ?>>Outline</option>
+                                                        <option value="soft" <?php echo $as === 'soft' ? 'selected' : ''; ?>>Soft</option>
+                                                        <option value="glass" <?php echo $as === 'glass' ? 'selected' : ''; ?>>Glass</option>
+                                                    </select>
+                                                </div>
+                                                <div class="field">
+                                                    <label>Shape</label>
+                                                    <select name="attachments[<?php echo $att['id']; ?>][button_shape]" style="font-size: 0.82rem; padding: 6px 8px;">
+                                                        <?php $ash = $att['button_shape'] ?? 'rounded'; ?>
+                                                        <option value="rounded" <?php echo $ash === 'rounded' ? 'selected' : ''; ?>>Rounded</option>
+                                                        <option value="pill" <?php echo $ash === 'pill' ? 'selected' : ''; ?>>Pill</option>
+                                                        <option value="square" <?php echo $ash === 'square' ? 'selected' : ''; ?>>Square</option>
+                                                    </select>
+                                                </div>
+                                                <div class="field">
+                                                    <label>Icon</label>
+                                                    <select name="attachments[<?php echo $att['id']; ?>][button_icon]" style="font-size: 0.82rem; padding: 6px 8px;">
+                                                        <?php $ai = $att['button_icon'] ?? $att['icon'] ?? 'download'; ?>
+                                                        <option value="download" <?php echo $ai === 'download' ? 'selected' : ''; ?>>Download</option>
+                                                        <option value="file-pdf" <?php echo $ai === 'file-pdf' ? 'selected' : ''; ?>>PDF</option>
+                                                        <option value="file-alt" <?php echo $ai === 'file-alt' ? 'selected' : ''; ?>>Document</option>
+                                                        <option value="cloud-arrow-down" <?php echo $ai === 'cloud-arrow-down' ? 'selected' : ''; ?>>Cloud</option>
+                                                        <option value="none" <?php echo $ai === 'none' ? 'selected' : ''; ?>>None</option>
+                                                    </select>
+                                                </div>
+                                                <div class="field">
+                                                    <label>Order</label>
+                                                    <input type="number" name="attachments[<?php echo $att['id']; ?>][display_order]" 
+                                                           value="<?php echo (int)($att['display_order'] ?? 0); ?>" 
+                                                           style="font-size: 0.82rem; padding: 6px 8px;">
+                                                </div>
+                                                <div class="field">
+                                                    <label>Active</label>
+                                                    <div style="padding-top: 6px;">
+                                                        <label style="display: inline-flex; align-items: center; gap: 5px; cursor: pointer; font-size: 0.8rem;">
+                                                            <input type="checkbox" name="attachments[<?php echo $att['id']; ?>][is_active]" value="1" 
+                                                                   <?php echo !empty($att['is_active']) ? 'checked' : ''; ?>>
+                                                            <span>Active</span>
+                                                        </label>
+                                                    </div>
+                                                </div>
+                                            </div>
+
+                                            <!-- Replace File Option -->
+                                            <div style="background: var(--surface); padding: 8px 12px; border-radius: 6px; display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 0.82rem;">
+                                                <div style="color: var(--secondary);">
+                                                    <i class="fas fa-rotate" style="margin-right: 4px;"></i>
+                                                    Replace file: <input type="file" name="attachment_replace[<?php echo $att['id']; ?>]" accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx" style="font-size: 0.8rem; margin-left: 6px;">
+                                                </div>
+                                                <div style="font-size: 0.74rem; color: var(--muted-foreground);">
+                                                    Leave empty to keep current file
+                                                </div>
+                                            </div>
+                                        </div>
+                                    <?php endforeach; ?>
+                                </div>
+                            </div>
+                        <?php endif; ?>
+
+                        <!-- New Attachments Upload Section -->
+                        <div>
+                            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px;">
+                                <h3 style="font-size: 0.9rem; font-weight: 700; text-transform: uppercase; color: var(--secondary); margin: 0; letter-spacing: 0.5px;">
+                                    Add New Supporting Documents
+                                </h3>
+                                <button type="button" class="btn btn-sm btn-outline" onclick="addNewAttachmentCard()" style="display: inline-flex; align-items: center; gap: 6px; font-weight: 600;">
+                                    <i class="fas fa-plus"></i> Add Another Document
+                                </button>
+                            </div>
+
+                            <div id="newAttachmentsContainer" style="display: flex; flex-direction: column; gap: 14px;">
+                                <!-- Dynamically added attachment cards via addNewAttachmentCard() -->
+                            </div>
+
+                            <div id="noNewAttachmentsPrompt" style="border: 1.5px dashed var(--border); border-radius: 10px; padding: 22px; text-align: center; color: var(--secondary); background: var(--surface);">
+                                <i class="fas fa-cloud-arrow-up" style="font-size: 1.6rem; color: var(--accent); margin-bottom: 8px; display: block;"></i>
+                                <div style="font-weight: 600; font-size: 0.92rem; margin-bottom: 4px;">Need to attach brochures, circulars, or forms?</div>
+                                <div style="font-size: 0.8rem; color: var(--muted-foreground); margin-bottom: 12px;">You can upload one or multiple PDF, Word, Excel, or PowerPoint documents.</div>
+                                <button type="button" class="btn btn-sm btn-primary" onclick="addNewAttachmentCard()" style="display: inline-flex; align-items: center; gap: 6px;">
+                                    <i class="fas fa-plus"></i> Add Document Attachment
+                                </button>
                             </div>
                         </div>
                     </div>
@@ -1433,12 +2310,289 @@ include 'includes/admin_nav.php';
         });
     }
 
+    // ── Action Buttons Color Sync & Preview ──
+    function syncColorInput(colorPicker, textInputId) {
+        var txt = document.getElementById(textInputId);
+        if (txt) {
+            txt.value = colorPicker.value.toUpperCase();
+        }
+        updateLiveButtonsPreview();
+    }
+
+    function syncColorPicker(textInput) {
+        var val = textInput.value.trim();
+        if (/^#[0-9A-Fa-f]{6}$/.test(val)) {
+            var picker = textInput.previousElementSibling;
+            if (picker && picker.type === 'color') {
+                picker.value = val;
+            }
+        }
+        updateLiveButtonsPreview();
+    }
+
+    function getSvgIconJs(iconName) {
+        switch (iconName) {
+            case 'phone':
+                return '<svg style="width:16px;height:16px;flex-shrink:0;" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 5a2 2 0 012-2h3.28a1 1 0 01.948.684l1.498 4.493a1 1 0 01-.502 1.21l-2.257 1.13a11.042 11.042 0 005.516 5.516l1.13-2.257a1 1 0 011.21-.502l4.493 1.498a1 1 0 01.684.949V19a2 2 0 01-2 2h-1C9.716 21 3 14.284 3 6V5z"/></svg>';
+            case 'phone-call':
+                return '<svg style="width:16px;height:16px;flex-shrink:0;" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 5a2 2 0 012-2h3.28a1 1 0 01.948.684l1.498 4.493a1 1 0 01-.502 1.21l-2.257 1.13a11.042 11.042 0 005.516 5.516l1.13-2.257a1 1 0 011.21-.502l4.493 1.498a1 1 0 01.684.949V19a2 2 0 01-2 2h-1C9.716 21 3 14.284 3 6V5z"/><path stroke-linecap="round" stroke-linejoin="round" d="M15 7a4 4 0 014 4m-4-8a8 8 0 018 8"/></svg>';
+            case 'headset':
+                return '<svg style="width:16px;height:16px;flex-shrink:0;" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 18v-6a9 9 0 0118 0v6"/><path stroke-linecap="round" stroke-linejoin="round" d="M21 19a2 2 0 01-2 2h-1a2 2 0 01-2-2v-3a2 2 0 012-2h3v5zM3 19a2 2 0 002 2h1a2 2 0 002-2v-3a2 2 0 00-2-2H3v5z"/></svg>';
+            case 'envelope':
+                return '<svg style="width:16px;height:16px;flex-shrink:0;" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 8l7.89 5.26a2 2 0 002.22 0L21 8M5 19h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"/></svg>';
+            case 'paper-plane':
+                return '<svg style="width:16px;height:16px;flex-shrink:0;" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/></svg>';
+            case 'external-link':
+                return '<svg style="width:16px;height:16px;flex-shrink:0;" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"/></svg>';
+            case 'arrow-right':
+                return '<svg style="width:16px;height:16px;flex-shrink:0;" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M14 5l7 7m0 0l-7 7m7-7H3"/></svg>';
+            case 'globe':
+                return '<svg style="width:16px;height:16px;flex-shrink:0;" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 014 10 15.3 15.3 0 01-4 10 15.3 15.3 0 01-4-10 15.3 15.3 0 014-10z"/></svg>';
+            case 'hand-pointer':
+                return '<svg style="width:16px;height:16px;flex-shrink:0;" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15 15l-2 5L9 9l11 4-5 2zm0 0l5 5M7.188 2.239l.777 2.897M5.136 7.965l-2.898-.777M13.95 4.05l-2.122 2.122m-5.657 5.656l-2.12 2.122"/></svg>';
+            case 'download':
+                return '<svg style="width:16px;height:16px;flex-shrink:0;" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>';
+            default:
+                return '';
+        }
+    }
+
+    function buildButtonCssJs(bgColor, textColor, style, shape) {
+        var css = 'font-weight:600; text-decoration:none; display:inline-flex; align-items:center; gap:8px; padding:10px 20px; font-size:0.92rem; transition:all 0.15s ease; cursor:pointer;';
+        
+        if (shape === 'pill') {
+            css += ' border-radius:9999px;';
+        } else if (shape === 'square') {
+            css += ' border-radius:2px;';
+        } else {
+            css += ' border-radius:8px;';
+        }
+
+        if (style === 'outline') {
+            css += ' background:transparent; color:' + bgColor + '; border:2px solid ' + bgColor + ';';
+        } else if (style === 'soft') {
+            css += ' background:' + bgColor + '22; color:' + bgColor + '; border:1.5px solid ' + bgColor + '44;';
+        } else if (style === 'glass') {
+            css += ' background:' + bgColor + 'cc; color:' + textColor + '; backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px); border:1px solid rgba(255,255,255,0.25); box-shadow:0 4px 12px ' + bgColor + '33;';
+        } else {
+            // solid
+            css += ' background:' + bgColor + '; color:' + textColor + '; border:1.5px solid ' + bgColor + '; box-shadow:0 2px 8px ' + bgColor + '44;';
+        }
+        return css;
+    }
+
+    function updateLiveButtonsPreview() {
+        var bar = document.getElementById('liveButtonsPreviewBar');
+        if (!bar) return;
+
+        bar.innerHTML = '';
+        var buttonsCount = 0;
+
+        // 1. Call Button
+        var callCb = document.getElementById('call_button_enabled');
+        var callPhone = document.getElementById('call_button_phone') ? document.getElementById('call_button_phone').value.trim() : '';
+        var callLabel = document.getElementById('call_button_label') ? document.getElementById('call_button_label').value.trim() : 'Call Now';
+        var callBg = document.getElementById('call_btn_bg_input') ? document.getElementById('call_btn_bg_input').value.trim() : '#10B981';
+        var callTxt = document.getElementById('call_btn_text_input') ? document.getElementById('call_btn_text_input').value.trim() : '#FFFFFF';
+        var callStyle = document.getElementById('call_button_style') ? document.getElementById('call_button_style').value : 'solid';
+        var callShape = document.getElementById('call_button_shape') ? document.getElementById('call_button_shape').value : 'rounded';
+        var callIcon = document.getElementById('call_button_icon') ? document.getElementById('call_button_icon').value : 'phone';
+
+        if (callCb && callCb.checked && callPhone && callLabel) {
+            buttonsCount++;
+            var a = document.createElement('a');
+            a.href = 'javascript:void(0);';
+            a.style.cssText = buildButtonCssJs(callBg, callTxt, callStyle, callShape);
+            a.innerHTML = getSvgIconJs(callIcon) + '<span>' + callLabel + '</span>';
+            a.title = 'Call: ' + callPhone;
+            bar.appendChild(a);
+        }
+
+        // 2. Email Button
+        var emailCb = document.getElementById('email_button_enabled');
+        var emailAddr = document.getElementById('email_button_address') ? document.getElementById('email_button_address').value.trim() : '';
+        var emailLabel = document.getElementById('email_button_label') ? document.getElementById('email_button_label').value.trim() : 'Email Us';
+        var emailBg = document.getElementById('email_btn_bg_input') ? document.getElementById('email_btn_bg_input').value.trim() : '#3B82F6';
+        var emailTxt = document.getElementById('email_btn_text_input') ? document.getElementById('email_btn_text_input').value.trim() : '#FFFFFF';
+        var emailStyle = document.getElementById('email_button_style') ? document.getElementById('email_button_style').value : 'solid';
+        var emailShape = document.getElementById('email_button_shape') ? document.getElementById('email_button_shape').value : 'rounded';
+        var emailIcon = document.getElementById('email_button_icon') ? document.getElementById('email_button_icon').value : 'envelope';
+
+        if (emailCb && emailCb.checked && emailAddr && emailLabel) {
+            buttonsCount++;
+            var a = document.createElement('a');
+            a.href = 'javascript:void(0);';
+            a.style.cssText = buildButtonCssJs(emailBg, emailTxt, emailStyle, emailShape);
+            a.innerHTML = getSvgIconJs(emailIcon) + '<span>' + emailLabel + '</span>';
+            a.title = 'Email: ' + emailAddr;
+            bar.appendChild(a);
+        }
+
+        // 3. Custom Call To Action Button
+        var ctaText = document.getElementById('action_button_text') ? document.getElementById('action_button_text').value.trim() : '';
+        var ctaUrl = document.getElementById('action_button_url') ? document.getElementById('action_button_url').value.trim() : '';
+        var ctaBg = document.getElementById('action_btn_bg_input') ? document.getElementById('action_btn_bg_input').value.trim() : '#6D28D9';
+        var ctaTxt = document.getElementById('action_btn_text_input') ? document.getElementById('action_btn_text_input').value.trim() : '#FFFFFF';
+        var ctaStyle = document.getElementById('action_button_style') ? document.getElementById('action_button_style').value : 'solid';
+        var ctaShape = document.getElementById('action_button_shape') ? document.getElementById('action_button_shape').value : 'rounded';
+        var ctaIcon = document.getElementById('action_button_icon') ? document.getElementById('action_button_icon').value : 'external-link';
+
+        if (ctaText && ctaUrl) {
+            buttonsCount++;
+            var a = document.createElement('a');
+            a.href = 'javascript:void(0);';
+            a.style.cssText = buildButtonCssJs(ctaBg, ctaTxt, ctaStyle, ctaShape);
+            a.innerHTML = getSvgIconJs(ctaIcon) + '<span>' + ctaText + '</span>';
+            a.title = 'CTA: ' + ctaUrl;
+            bar.appendChild(a);
+        }
+
+        if (buttonsCount === 0) {
+            bar.innerHTML = '<span style="font-size: 0.82rem; color: var(--muted-foreground); font-style: italic;"><i class="fas fa-info-circle"></i> No action buttons active currently. Complete phone, email, or CTA fields to display buttons.</span>';
+        }
+    }
+
+    // ── Dynamic New Attachment Cards ──
+    var newAttachmentIdx = 0;
+    function addNewAttachmentCard() {
+        var container = document.getElementById('newAttachmentsContainer');
+        var prompt = document.getElementById('noNewAttachmentsPrompt');
+        if (!container) return;
+
+        if (prompt) prompt.style.display = 'none';
+
+        var idx = newAttachmentIdx++;
+        var card = document.createElement('div');
+        card.className = 'new-attachment-card';
+        card.id = 'newAttCard_' + idx;
+        card.style.cssText = 'border: 1.5px dashed var(--accent, #7c3aed); border-radius: 10px; padding: 16px; background: var(--card); position: relative;';
+
+        card.innerHTML = `
+            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; border-bottom: 1px solid var(--border); padding-bottom: 10px;">
+                <div style="display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 0.92rem; color: var(--foreground);">
+                    <i class="fas fa-paperclip" style="color: var(--accent);"></i>
+                    <span>New Document #` + (idx + 1) + `</span>
+                    <span class="badge blue" style="font-size: 0.7rem;">Pending Upload</span>
+                </div>
+                <button type="button" class="btn btn-xs btn-outline" onclick="removeNewAttachmentCard(` + idx + `)" style="color: var(--red); border-color: var(--red);">
+                    <i class="fas fa-times"></i> Cancel
+                </button>
+            </div>
+
+            <div class="field" style="margin-bottom: 12px;">
+                <label style="font-size: 0.82rem; font-weight: 700;">Select Document File <span class="req">*</span></label>
+                <input type="file" name="new_attachments[` + idx + `]" required 
+                       accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx" 
+                       onchange="autoFillAttachmentTitle(this, ` + idx + `)"
+                       style="font-size: 0.84rem; padding: 6px;">
+                <div class="help">Allowed: PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX (Max 10 MB).</div>
+            </div>
+
+            <div class="form-grid" style="grid-template-columns: 1.5fr 2fr 1fr; gap: 12px; margin-bottom: 12px;">
+                <div class="field">
+                    <label style="font-size: 0.82rem; font-weight: 700;">Document Title <span class="req">*</span></label>
+                    <input type="text" id="new_att_title_` + idx + `" name="new_attachment_meta[` + idx + `][title]" required 
+                           placeholder="e.g. Download Prospectus">
+                </div>
+                <div class="field">
+                    <label style="font-size: 0.82rem; font-weight: 700;">Short Description (Optional)</label>
+                    <input type="text" name="new_attachment_meta[` + idx + `][description]" 
+                           placeholder="Brief context e.g. Official syllabus and eligibility rules">
+                </div>
+                <div class="field">
+                    <label style="font-size: 0.82rem; font-weight: 700;">Download Button Label</label>
+                    <input type="text" name="new_attachment_meta[` + idx + `][button_label]" value="Download" placeholder="Download">
+                </div>
+            </div>
+
+            <div class="form-grid" style="grid-template-columns: 1fr 1fr 1fr 1fr 1fr 0.8fr 0.8fr; gap: 10px;">
+                <div class="field">
+                    <label style="font-size: 0.78rem;">Button BG</label>
+                    <div style="display: flex; align-items: center; gap: 4px;">
+                        <input type="color" value="#4338CA" onchange="syncColorInput(this, 'new_att_bg_` + idx + `')" style="width: 32px; height: 32px; padding: 2px; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; background: transparent;">
+                        <input type="text" id="new_att_bg_` + idx + `" name="new_attachment_meta[` + idx + `][button_bg_color]" value="#4338CA" maxlength="7" pattern="^#[0-9A-Fa-f]{6}$" oninput="syncColorPicker(this)" style="font-family: monospace; font-size: 0.78rem; padding: 5px 6px;">
+                    </div>
+                </div>
+                <div class="field">
+                    <label style="font-size: 0.78rem;">Button Text</label>
+                    <div style="display: flex; align-items: center; gap: 4px;">
+                        <input type="color" value="#FFFFFF" onchange="syncColorInput(this, 'new_att_txt_` + idx + `')" style="width: 32px; height: 32px; padding: 2px; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; background: transparent;">
+                        <input type="text" id="new_att_txt_` + idx + `" name="new_attachment_meta[` + idx + `][button_text_color]" value="#FFFFFF" maxlength="7" pattern="^#[0-9A-Fa-f]{6}$" oninput="syncColorPicker(this)" style="font-family: monospace; font-size: 0.78rem; padding: 5px 6px;">
+                    </div>
+                </div>
+                <div class="field">
+                    <label style="font-size: 0.78rem;">Style</label>
+                    <select name="new_attachment_meta[` + idx + `][button_style]" style="font-size: 0.82rem; padding: 6px 8px;">
+                        <option value="solid" selected>Solid</option>
+                        <option value="outline">Outline</option>
+                        <option value="soft">Soft</option>
+                        <option value="glass">Glass</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label style="font-size: 0.78rem;">Shape</label>
+                    <select name="new_attachment_meta[` + idx + `][button_shape]" style="font-size: 0.82rem; padding: 6px 8px;">
+                        <option value="rounded" selected>Rounded</option>
+                        <option value="pill">Pill</option>
+                        <option value="square">Square</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label style="font-size: 0.78rem;">Icon</label>
+                    <select name="new_attachment_meta[` + idx + `][button_icon]" style="font-size: 0.82rem; padding: 6px 8px;">
+                        <option value="download" selected>Download</option>
+                        <option value="file-pdf">PDF</option>
+                        <option value="file-alt">Document</option>
+                        <option value="cloud-arrow-down">Cloud</option>
+                        <option value="none">None</option>
+                    </select>
+                </div>
+                <div class="field">
+                    <label style="font-size: 0.78rem;">Order</label>
+                    <input type="number" name="new_attachment_meta[` + idx + `][display_order]" value="` + idx + `" style="font-size: 0.82rem; padding: 6px 8px;">
+                </div>
+                <div class="field">
+                    <label style="font-size: 0.78rem;">Active</label>
+                    <div style="padding-top: 6px;">
+                        <label style="display: inline-flex; align-items: center; gap: 5px; cursor: pointer; font-size: 0.8rem;">
+                            <input type="checkbox" name="new_attachment_meta[` + idx + `][is_active]" value="1" checked>
+                            <span>Active</span>
+                        </label>
+                    </div>
+                </div>
+            </div>
+        `;
+
+        container.appendChild(card);
+    }
+
+    function removeNewAttachmentCard(idx) {
+        var card = document.getElementById('newAttCard_' + idx);
+        if (card) {
+            card.remove();
+        }
+        var container = document.getElementById('newAttachmentsContainer');
+        var prompt = document.getElementById('noNewAttachmentsPrompt');
+        if (container && container.children.length === 0 && prompt) {
+            prompt.style.display = 'block';
+        }
+    }
+
+    function autoFillAttachmentTitle(fileInput, idx) {
+        if (!fileInput.files || fileInput.files.length === 0) return;
+        var fileName = fileInput.files[0].name;
+        var titleInput = document.getElementById('new_att_title_' + idx);
+        if (titleInput && (!titleInput.value || titleInput.value.trim() === '')) {
+            var cleanTitle = fileName.replace(/\.[^/.]+$/, '').replace(/[-_]+/g, ' ');
+            cleanTitle = cleanTitle.charAt(0).toUpperCase() + cleanTitle.slice(1);
+            titleInput.value = cleanTitle;
+        }
+    }
+
     function previewCurrentForm() {
         var title = document.querySelector('input[name="title"]') ? document.querySelector('input[name="title"]').value : '';
         var shortDesc = document.querySelector('textarea[name="short_description"]') ? document.querySelector('textarea[name="short_description"]').value : '';
         var fullDesc = (typeof quill !== 'undefined' && quill) ? quill.root.innerHTML : '';
-        var btnText = document.querySelector('input[name="action_button_text"]') ? document.querySelector('input[name="action_button_text"]').value : '';
-        var btnUrl = document.querySelector('input[name="action_button_url"]') ? document.querySelector('input[name="action_button_url"]').value : '';
         var pubAt = document.querySelector('input[name="publish_at"]') ? document.querySelector('input[name="publish_at"]').value : '';
         var expAt = document.querySelector('input[name="expires_at"]') ? document.querySelector('input[name="expires_at"]').value : '';
         var banner = document.querySelector('input[name="existing_banner"]') ? document.querySelector('input[name="existing_banner"]').value : '';
@@ -1452,12 +2606,76 @@ include 'includes/admin_nav.php';
             }
         });
 
+        // Collect configured action buttons for preview
+        var previewButtons = [];
+
+        var callCb = document.getElementById('call_button_enabled');
+        var callPhone = document.getElementById('call_button_phone') ? document.getElementById('call_button_phone').value.trim() : '';
+        var callLabel = document.getElementById('call_button_label') ? document.getElementById('call_button_label').value.trim() : 'Call Now';
+        var callBg = document.getElementById('call_btn_bg_input') ? document.getElementById('call_btn_bg_input').value.trim() : '#10B981';
+        var callTxt = document.getElementById('call_btn_text_input') ? document.getElementById('call_btn_text_input').value.trim() : '#FFFFFF';
+        var callStyle = document.getElementById('call_button_style') ? document.getElementById('call_button_style').value : 'solid';
+        var callShape = document.getElementById('call_button_shape') ? document.getElementById('call_button_shape').value : 'rounded';
+        var callIcon = document.getElementById('call_button_icon') ? document.getElementById('call_button_icon').value : 'phone';
+
+        if (callCb && callCb.checked && callPhone && callLabel) {
+            previewButtons.push({
+                label: callLabel,
+                url: 'tel:' + callPhone.replace(/[^0-9+]/g, ''),
+                styleCss: buildButtonCssJs(callBg, callTxt, callStyle, callShape),
+                shape: callShape,
+                iconHtml: getSvgIconJs(callIcon)
+            });
+        }
+
+        var emailCb = document.getElementById('email_button_enabled');
+        var emailAddr = document.getElementById('email_button_address') ? document.getElementById('email_button_address').value.trim() : '';
+        var emailSub = document.getElementById('email_button_subject') ? document.getElementById('email_button_subject').value.trim() : '';
+        var emailLabel = document.getElementById('email_button_label') ? document.getElementById('email_button_label').value.trim() : 'Email Us';
+        var emailBg = document.getElementById('email_btn_bg_input') ? document.getElementById('email_btn_bg_input').value.trim() : '#3B82F6';
+        var emailTxt = document.getElementById('email_btn_text_input') ? document.getElementById('email_btn_text_input').value.trim() : '#FFFFFF';
+        var emailStyle = document.getElementById('email_button_style') ? document.getElementById('email_button_style').value : 'solid';
+        var emailShape = document.getElementById('email_button_shape') ? document.getElementById('email_button_shape').value : 'rounded';
+        var emailIcon = document.getElementById('email_button_icon') ? document.getElementById('email_button_icon').value : 'envelope';
+
+        if (emailCb && emailCb.checked && emailAddr && emailLabel) {
+            var mailtoUrl = 'mailto:' + encodeURIComponent(emailAddr);
+            if (emailSub) mailtoUrl += '?subject=' + encodeURIComponent(emailSub);
+            previewButtons.push({
+                label: emailLabel,
+                url: mailtoUrl,
+                styleCss: buildButtonCssJs(emailBg, emailTxt, emailStyle, emailShape),
+                shape: emailShape,
+                iconHtml: getSvgIconJs(emailIcon)
+            });
+        }
+
+        var ctaText = document.getElementById('action_button_text') ? document.getElementById('action_button_text').value.trim() : '';
+        var ctaUrl = document.getElementById('action_button_url') ? document.getElementById('action_button_url').value.trim() : '';
+        var ctaBg = document.getElementById('action_btn_bg_input') ? document.getElementById('action_btn_bg_input').value.trim() : '#6D28D9';
+        var ctaTxt = document.getElementById('action_btn_text_input') ? document.getElementById('action_btn_text_input').value.trim() : '#FFFFFF';
+        var ctaStyle = document.getElementById('action_button_style') ? document.getElementById('action_button_style').value : 'solid';
+        var ctaShape = document.getElementById('action_button_shape') ? document.getElementById('action_button_shape').value : 'rounded';
+        var ctaIcon = document.getElementById('action_button_icon') ? document.getElementById('action_button_icon').value : 'external-link';
+
+        if (ctaText && ctaUrl) {
+            previewButtons.push({
+                label: ctaText,
+                url: ctaUrl,
+                styleCss: buildButtonCssJs(ctaBg, ctaTxt, ctaStyle, ctaShape),
+                shape: ctaShape,
+                iconHtml: getSvgIconJs(ctaIcon),
+                target: '_blank'
+            });
+        }
+
         openPostPreview({
             title: title || 'Draft Update Preview',
             short_desc: shortDesc,
             full_desc: fullDesc,
-            btn_text: btnText,
-            btn_url: btnUrl,
+            btn_text: ctaText,
+            btn_url: ctaUrl,
+            buttons: previewButtons,
             publish_at: pubAt,
             expires_at: expAt,
             banner: banner,
@@ -1466,8 +2684,11 @@ include 'includes/admin_nav.php';
         });
     }
 
-    // Run keyword filter on page load
-    document.addEventListener('DOMContentLoaded', filterKeywordsByCategory);
+    // Run keyword filter and live button preview on page load
+    document.addEventListener('DOMContentLoaded', function() {
+        filterKeywordsByCategory();
+        updateLiveButtonsPreview();
+    });
     </script>
 
 <?php else: ?>
@@ -1748,7 +2969,7 @@ include 'includes/admin_nav.php';
 
             <div id="pvFullDesc" style="font-size: 0.9rem; line-height: 1.65; color: var(--foreground); margin-bottom: 20px;"></div>
 
-            <div id="pvActionWrap" style="margin-bottom: 20px; display: none;">
+            <div id="pvActionWrap" style="margin-bottom: 20px; display: none; flex-wrap: wrap; gap: 10px; align-items: center;">
                 <a id="pvActionBtn" href="#" target="_blank" class="btn btn-primary" style="padding: 10px 22px;"></a>
             </div>
 
@@ -1767,6 +2988,14 @@ include 'includes/admin_nav.php';
 <form id="deletePostForm" method="POST" action="pepp-updates-posts.php" style="display: none;">
     <input type="hidden" name="action" value="delete">
     <input type="hidden" name="id" id="deletePostId" value="">
+    <?php echo csrf_field(); ?>
+</form>
+
+<!-- Hidden Delete Attachment Form (Enforces Secure POST + CSRF) -->
+<form id="deleteAttachmentForm" method="POST" action="pepp-updates-posts.php" style="display: none;">
+    <input type="hidden" name="post_action" value="delete_attachment">
+    <input type="hidden" name="post_id" id="deleteAttachmentPostId" value="">
+    <input type="hidden" name="attachment_id" id="deleteAttachmentId" value="">
     <?php echo csrf_field(); ?>
 </form>
 
@@ -1859,6 +3088,15 @@ function confirmDeletePost(id, title) {
     return false;
 }
 
+function confirmDeleteAttachment(attId, postId, title) {
+    if (confirm('Are you sure you want to permanently delete the document "' + title + '"? This will remove the file from storage and cannot be undone.')) {
+        document.getElementById('deleteAttachmentPostId').value = postId;
+        document.getElementById('deleteAttachmentId').value = attId;
+        document.getElementById('deleteAttachmentForm').submit();
+    }
+    return false;
+}
+
 function openPostPreview(data) {
     document.getElementById('pvTitle').textContent = data.title || '';
     
@@ -1887,12 +3125,34 @@ function openPostPreview(data) {
 
     document.getElementById('pvFullDesc').innerHTML = data.full_desc || '';
 
+    // Action buttons in preview
     var actWrap = document.getElementById('pvActionWrap');
-    var actBtn = document.getElementById('pvActionBtn');
-    if (data.btn_text && data.btn_url) {
-        actBtn.textContent = data.btn_text;
-        actBtn.href = data.btn_url;
-        actWrap.style.display = 'block';
+    actWrap.innerHTML = '';
+    var hasAnyBtn = false;
+
+    if (data.buttons && Array.isArray(data.buttons) && data.buttons.length > 0) {
+        data.buttons.forEach(function(btn) {
+            hasAnyBtn = true;
+            var a = document.createElement('a');
+            a.href = btn.url || '#';
+            a.style.cssText = btn.styleCss || 'padding: 10px 20px; font-weight: 600; text-decoration: none; display: inline-flex; align-items: center; gap: 8px; font-size: 0.92rem;';
+            if (btn.target) a.target = btn.target;
+            a.innerHTML = (btn.iconHtml || '') + '<span>' + (btn.label || 'Action') + '</span>';
+            actWrap.appendChild(a);
+        });
+    } else if (data.btn_text && data.btn_url) {
+        hasAnyBtn = true;
+        var a = document.createElement('a');
+        a.href = data.btn_url;
+        a.target = '_blank';
+        a.className = 'btn btn-primary';
+        a.style.padding = '10px 22px';
+        a.textContent = data.btn_text;
+        actWrap.appendChild(a);
+    }
+
+    if (hasAnyBtn) {
+        actWrap.style.display = 'flex';
     } else {
         actWrap.style.display = 'none';
     }
@@ -1959,13 +3219,15 @@ function openViewAnalytics(postId, postTitle) {
                     // Location status badge & map link
                     var locHtml = '<span class="badge gray">Not Shared</span>';
                     var mapHtml = '<span style="color:var(--secondary);font-size:0.75rem;">-</span>';
-                    if (v.location_status === 'granted' && v.latitude && v.longitude) {
+                    if (v.location_status === 'granted') {
                         locHtml = '<span class="badge green"><i class="fas fa-location-dot"></i> Granted</span>';
-                        var lat = parseFloat(v.latitude).toFixed(4);
-                        var lng = parseFloat(v.longitude).toFixed(4);
-                        var mapsUrl = 'https://www.google.com/maps?q=' + v.latitude + ',' + v.longitude;
-                        mapHtml = '<a href="' + mapsUrl + '" target="_blank" class="btn btn-sm btn-outline" style="font-size:0.72rem;padding:2px 7px;display:inline-flex;align-items:center;gap:4px;" title="Open in Google Maps">' +
-                                  '<i class="fas fa-map-location-dot" style="color:#ea4335;"></i> ' + lat + ', ' + lng + '</a>';
+                        if (v.latitude !== null && v.longitude !== null && v.latitude !== '' && v.longitude !== '') {
+                            var lat = parseFloat(v.latitude).toFixed(4);
+                            var lng = parseFloat(v.longitude).toFixed(4);
+                            var mapsUrl = 'https://www.google.com/maps?q=' + encodeURIComponent(v.latitude) + ',' + encodeURIComponent(v.longitude);
+                            mapHtml = '<a href="' + mapsUrl + '" target="_blank" class="btn btn-sm btn-outline" style="font-size:0.72rem;padding:2px 7px;display:inline-flex;align-items:center;gap:4px;" title="Open in Google Maps">' +
+                                      '<i class="fas fa-map-location-dot" style="color:#ea4335;"></i> ' + lat + ', ' + lng + '</a>';
+                        }
                     } else if (v.location_status === 'denied') {
                         locHtml = '<span class="badge red"><i class="fas fa-ban"></i> Denied</span>';
                     }

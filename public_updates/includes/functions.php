@@ -820,6 +820,217 @@ function pepp_public_verify_ad_token(string $token, int $adId, int $postId): boo
 }
 
 /**
+ * Master catalog of country calling codes, flags, and national phone length rules.
+ * India (+91) is default and first, followed by GCC/Middle East (high traffic for NRI students),
+ * then alphabetical by country name.
+ */
+function pepp_get_country_dial_codes(): array {
+    return [
+        ['code' => 'IN', 'name' => 'India', 'dial' => '+91', 'flag' => '🇮🇳', 'min' => 10, 'max' => 10, 'placeholder' => 'Enter your 10-digit WhatsApp number'],
+        ['code' => 'SA', 'name' => 'Saudi Arabia', 'dial' => '+966', 'flag' => '🇸🇦', 'min' => 9, 'max' => 9, 'placeholder' => 'Enter your 9-digit WhatsApp number'],
+        ['code' => 'AE', 'name' => 'United Arab Emirates', 'dial' => '+971', 'flag' => '🇦🇪', 'min' => 9, 'max' => 9, 'placeholder' => 'Enter your 9-digit WhatsApp number'],
+        ['code' => 'QA', 'name' => 'Qatar', 'dial' => '+974', 'flag' => '🇶🇦', 'min' => 8, 'max' => 8, 'placeholder' => 'Enter your 8-digit WhatsApp number'],
+        ['code' => 'OM', 'name' => 'Oman', 'dial' => '+968', 'flag' => '🇴🇲', 'min' => 8, 'max' => 8, 'placeholder' => 'Enter your 8-digit WhatsApp number'],
+        ['code' => 'KW', 'name' => 'Kuwait', 'dial' => '+965', 'flag' => '🇰🇼', 'min' => 8, 'max' => 8, 'placeholder' => 'Enter your 8-digit WhatsApp number'],
+        ['code' => 'BH', 'name' => 'Bahrain', 'dial' => '+973', 'flag' => '🇧🇭', 'min' => 8, 'max' => 8, 'placeholder' => 'Enter your 8-digit WhatsApp number'],
+        ['code' => 'GB', 'name' => 'United Kingdom', 'dial' => '+44', 'flag' => '🇬🇧', 'min' => 10, 'max' => 10, 'placeholder' => 'Enter your 10-digit mobile number'],
+        ['code' => 'US', 'name' => 'United States', 'dial' => '+1', 'flag' => '🇺🇸', 'min' => 10, 'max' => 10, 'placeholder' => 'Enter your 10-digit phone number'],
+        ['code' => 'CA', 'name' => 'Canada', 'dial' => '+1', 'flag' => '🇨🇦', 'min' => 10, 'max' => 10, 'placeholder' => 'Enter your 10-digit phone number'],
+        ['code' => 'AU', 'name' => 'Australia', 'dial' => '+61', 'flag' => '🇦🇺', 'min' => 9, 'max' => 9, 'placeholder' => 'Enter your 9-digit mobile number'],
+        ['code' => 'MY', 'name' => 'Malaysia', 'dial' => '+60', 'flag' => '🇲🇾', 'min' => 9, 'max' => 10, 'placeholder' => 'Enter your mobile number'],
+        ['code' => 'SG', 'name' => 'Singapore', 'dial' => '+65', 'flag' => '🇸🇬', 'min' => 8, 'max' => 8, 'placeholder' => 'Enter your 8-digit mobile number'],
+        ['code' => 'MV', 'name' => 'Maldives', 'dial' => '+960', 'flag' => '🇲🇻', 'min' => 7, 'max' => 7, 'placeholder' => 'Enter your 7-digit number'],
+        ['code' => 'NP', 'name' => 'Nepal', 'dial' => '+977', 'flag' => '🇳🇵', 'min' => 10, 'max' => 10, 'placeholder' => 'Enter your 10-digit mobile number'],
+        ['code' => 'BD', 'name' => 'Bangladesh', 'dial' => '+880', 'flag' => '🇧🇩', 'min' => 10, 'max' => 10, 'placeholder' => 'Enter your 10-digit mobile number'],
+        ['code' => 'LK', 'name' => 'Sri Lanka', 'dial' => '+94', 'flag' => '🇱🇰', 'min' => 9, 'max' => 9, 'placeholder' => 'Enter your 9-digit mobile number'],
+        ['code' => 'PK', 'name' => 'Pakistan', 'dial' => '+92', 'flag' => '🇵🇰', 'min' => 10, 'max' => 10, 'placeholder' => 'Enter your 10-digit mobile number'],
+        ['code' => 'DE', 'name' => 'Germany', 'dial' => '+49', 'flag' => '🇩🇪', 'min' => 10, 'max' => 11, 'placeholder' => 'Enter your mobile number'],
+        ['code' => 'FR', 'name' => 'France', 'dial' => '+33', 'flag' => '🇫🇷', 'min' => 9, 'max' => 9, 'placeholder' => 'Enter your 9-digit mobile number'],
+        ['code' => 'IT', 'name' => 'Italy', 'dial' => '+39', 'flag' => '🇮🇹', 'min' => 9, 'max' => 10, 'placeholder' => 'Enter your mobile number'],
+        ['code' => 'IE', 'name' => 'Ireland', 'dial' => '+353', 'flag' => '🇮🇪', 'min' => 9, 'max' => 9, 'placeholder' => 'Enter your 9-digit mobile number'],
+        ['code' => 'NZ', 'name' => 'New Zealand', 'dial' => '+64', 'flag' => '🇳🇿', 'min' => 8, 'max' => 10, 'placeholder' => 'Enter your mobile number'],
+        ['code' => 'ZA', 'name' => 'South Africa', 'dial' => '+27', 'flag' => '🇿🇦', 'min' => 9, 'max' => 9, 'placeholder' => 'Enter your 9-digit mobile number'],
+        ['code' => 'TR', 'name' => 'Turkey', 'dial' => '+90', 'flag' => '🇹🇷', 'min' => 10, 'max' => 10, 'placeholder' => 'Enter your 10-digit mobile number'],
+        ['code' => 'EG', 'name' => 'Egypt', 'dial' => '+20', 'flag' => '🇪🇬', 'min' => 10, 'max' => 10, 'placeholder' => 'Enter your 10-digit mobile number'],
+        ['code' => 'NG', 'name' => 'Nigeria', 'dial' => '+234', 'flag' => '🇳🇬', 'min' => 10, 'max' => 10, 'placeholder' => 'Enter your 10-digit mobile number'],
+        ['code' => 'ID', 'name' => 'Indonesia', 'dial' => '+62', 'flag' => '🇮🇩', 'min' => 9, 'max' => 12, 'placeholder' => 'Enter your mobile number'],
+        ['code' => 'PH', 'name' => 'Philippines', 'dial' => '+63', 'flag' => '🇵🇭', 'min' => 10, 'max' => 10, 'placeholder' => 'Enter your 10-digit mobile number'],
+    ];
+}
+
+/**
+ * Validates country calling code and national phone number server-side.
+ * Returns structured validation result with normalized E.164 string.
+ */
+function pepp_validate_international_phone(string $countryCode, string $rawPhone): array {
+    $raw = trim($rawPhone);
+    if ($raw === '') {
+        return ['valid' => false, 'error' => 'Please enter your WhatsApp number.', 'e164' => '', 'national_number' => '', 'country_code' => $countryCode];
+    }
+
+    // Reject letters or invalid characters (allow only digits, spaces, hyphens, parentheses, plus, dots)
+    if (preg_match('/[a-zA-Z]/', $raw)) {
+        return ['valid' => false, 'error' => 'Phone number must contain only numbers.', 'e164' => '', 'national_number' => '', 'country_code' => $countryCode];
+    }
+
+    // Authoritative country catalog validation
+    $catalog = pepp_get_country_dial_codes();
+    $validDials = [];
+    $matchedCountry = null;
+    $rawCountryUpper = strtoupper(trim($countryCode));
+
+    foreach ($catalog as $item) {
+        $validDials[$item['dial']] = $item;
+        if ($rawCountryUpper === $item['code']) {
+            $matchedCountry = $item;
+        }
+    }
+
+    if ($matchedCountry !== null) {
+        $dial = $matchedCountry['dial'];
+        $dialDigits = ltrim($dial, '+');
+    } else {
+        $dialDigits = preg_replace('/\D/', '', $countryCode);
+        if ($dialDigits === '') {
+            $dialDigits = '91';
+        }
+        $dial = '+' . $dialDigits;
+        if (isset($validDials[$dial])) {
+            $matchedCountry = $validDials[$dial];
+        }
+    }
+
+    // Reject unknown or fabricated country calling codes
+    if ($matchedCountry === null) {
+        return [
+            'valid' => false,
+            'error' => 'Please select a valid country calling code.',
+            'e164' => '',
+            'national_number' => preg_replace('/\D/', '', $raw),
+            'country_code' => $dial,
+        ];
+    }
+
+    // Strip formatting characters from number
+    $digits = preg_replace('/\D/', '', $raw);
+
+    // If student typed the country code inside the number field (e.g. +91 9876543210 or 919876543210), strip the duplicate country code prefix
+    $minLen = (int)($matchedCountry['min'] ?? 6);
+    if (strpos($digits, $dialDigits) === 0 && strlen($digits) > $minLen) {
+        $candidate = substr($digits, strlen($dialDigits));
+        if (strlen($candidate) >= $minLen) {
+            $digits = $candidate;
+        }
+    }
+
+    // Country-specific rules
+    switch ($dial) {
+        case '+91': // India: 10 digits, starts with 6, 7, 8, 9
+            if (strlen($digits) === 11 && strpos($digits, '0') === 0) {
+                $digits = substr($digits, 1);
+            }
+            if (strlen($digits) !== 10) {
+                return ['valid' => false, 'error' => 'Please enter a valid 10-digit WhatsApp number for India.', 'e164' => '', 'national_number' => $digits, 'country_code' => $dial];
+            }
+            if (!preg_match('/^[6-9]\d{9}$/', $digits)) {
+                return ['valid' => false, 'error' => 'Indian mobile numbers must start with 6, 7, 8, or 9.', 'e164' => '', 'national_number' => $digits, 'country_code' => $dial];
+            }
+            break;
+
+        case '+966': // Saudi Arabia: 9 digits, starts with 5
+            if (strlen($digits) === 10 && strpos($digits, '0') === 0) {
+                $digits = substr($digits, 1);
+            }
+            if (strlen($digits) !== 9) {
+                return ['valid' => false, 'error' => 'Please enter a valid 9-digit WhatsApp number for Saudi Arabia.', 'e164' => '', 'national_number' => $digits, 'country_code' => $dial];
+            }
+            if (!preg_match('/^5\d{8}$/', $digits)) {
+                return ['valid' => false, 'error' => 'Saudi mobile numbers must start with 5 (e.g. 5XXXXXXXX).', 'e164' => '', 'national_number' => $digits, 'country_code' => $dial];
+            }
+            break;
+
+        case '+971': // UAE: 9 digits, starts with 5
+            if (strlen($digits) === 10 && strpos($digits, '0') === 0) {
+                $digits = substr($digits, 1);
+            }
+            if (strlen($digits) !== 9) {
+                return ['valid' => false, 'error' => 'Please enter a valid 9-digit WhatsApp number for UAE.', 'e164' => '', 'national_number' => $digits, 'country_code' => $dial];
+            }
+            if (!preg_match('/^5\d{8}$/', $digits)) {
+                return ['valid' => false, 'error' => 'UAE mobile numbers must start with 5 (e.g. 5XXXXXXXX).', 'e164' => '', 'national_number' => $digits, 'country_code' => $dial];
+            }
+            break;
+
+        case '+974': // Qatar: 8 digits
+        case '+968': // Oman: 8 digits
+        case '+965': // Kuwait: 8 digits
+        case '+973': // Bahrain: 8 digits
+            if (strlen($digits) !== 8) {
+                return ['valid' => false, 'error' => 'Please enter a valid 8-digit WhatsApp number.', 'e164' => '', 'national_number' => $digits, 'country_code' => $dial];
+            }
+            break;
+
+        case '+1': // US & Canada: 10 digits
+            if (strlen($digits) === 11 && strpos($digits, '1') === 0) {
+                $digits = substr($digits, 1);
+            }
+            if (strlen($digits) !== 10) {
+                return ['valid' => false, 'error' => 'Please enter a valid 10-digit number for United States/Canada.', 'e164' => '', 'national_number' => $digits, 'country_code' => $dial];
+            }
+            if (!preg_match('/^[2-9]\d{2}[2-9]\d{6}$/', $digits)) {
+                return ['valid' => false, 'error' => 'Invalid North American numbering plan format (area code must start with 2-9).', 'e164' => '', 'national_number' => $digits, 'country_code' => $dial];
+            }
+            break;
+
+        case '+44': // UK: 10 digits
+            if (strlen($digits) === 11 && strpos($digits, '0') === 0) {
+                $digits = substr($digits, 1);
+            }
+            if (strlen($digits) !== 10) {
+                return ['valid' => false, 'error' => 'Please enter a valid 10-digit WhatsApp number for the UK.', 'e164' => '', 'national_number' => $digits, 'country_code' => $dial];
+            }
+            break;
+
+        default: // Supported catalog country fallback with catalog length rules
+            $countryMin = (int)($matchedCountry['min'] ?? 6);
+            $countryMax = (int)($matchedCountry['max'] ?? 15);
+            if (strlen($digits) > $countryMin && strpos($digits, '0') === 0) {
+                $digits = substr($digits, 1);
+            }
+            if (strlen($digits) < $countryMin || strlen($digits) > $countryMax) {
+                $countryName = $matchedCountry['name'] ?? 'selected country';
+                if ($countryMin === $countryMax) {
+                    return [
+                        'valid' => false,
+                        'error' => "Please enter a valid {$countryMin}-digit WhatsApp number for {$countryName}.",
+                        'e164' => '',
+                        'national_number' => $digits,
+                        'country_code' => $dial,
+                    ];
+                }
+                return [
+                    'valid' => false,
+                    'error' => "Please enter a valid {$countryMin} to {$countryMax}-digit WhatsApp number for {$countryName}.",
+                    'e164' => '',
+                    'national_number' => $digits,
+                    'country_code' => $dial,
+                ];
+            }
+            break;
+    }
+
+    $e164 = $dial . $digits;
+
+    return [
+        'valid' => true,
+        'country_code' => $dial,
+        'national_number' => $digits,
+        'e164' => $e164,
+        'error' => null,
+    ];
+}
+
+/**
  * Retrieves the highest priority active ad eligible for a specific published post.
  * Excludes draft, paused, and archived ads.
  * Evaluates both all-posts targeting and post-specific targeting.
@@ -847,10 +1058,14 @@ function pepp_public_get_eligible_ad(PDO $pdo, int $postId): ?array {
             }
         }
 
+        $hasBtnCols = pepp_updates_column_exists($pdo, 'updates_ads', 'button_bg_color');
+        $btnColsSql = $hasBtnCols ? ", a.button_bg_color, a.button_text_color, a.button_effect" : "";
+
         $sql = "
             SELECT DISTINCT a.id, a.title, a.slug, a.headline, a.subheadline, a.image_url,
                    a.button_text, a.target_all_posts, a.popup_delay_seconds, a.auto_convert_crm,
                    a.target_course_id, a.status, a.display_order
+                   {$btnColsSql}
             FROM updates_ads a
             LEFT JOIN updates_ad_posts uap ON (a.id = uap.ad_id)
             WHERE a.status = 'active'
@@ -868,6 +1083,15 @@ function pepp_public_get_eligible_ad(PDO $pdo, int $postId): ?array {
 
         if (!$ad) {
             return null;
+        }
+
+        $ad['button_bg_color'] = !empty($ad['button_bg_color']) ? $ad['button_bg_color'] : '#6D28D9';
+        $ad['button_text_color'] = !empty($ad['button_text_color']) ? $ad['button_text_color'] : '#FFFFFF';
+        $ad['button_effect'] = !empty($ad['button_effect']) ? $ad['button_effect'] : 'solid';
+
+        // Resolve banner image URL to public canonical absolute web URL
+        if (!empty($ad['image_url'])) {
+            $ad['image_url'] = pepp_public_resolve_banner($ad['image_url']);
         }
 
         // Clamp delay strictly to 1 - 600s
@@ -937,27 +1161,44 @@ function pepp_public_check_recent_duplicate(PDO $pdo, int $adId, string $phone, 
         $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
         $windowSql = ($driver === 'sqlite') ? "datetime('now', '-5 minutes')" : "DATE_SUB(NOW(), INTERVAL 5 MINUTE)";
         $stmt = $pdo->prepare("
-            SELECT id, name, created_at FROM updates_ad_leads
-            WHERE ad_id = ? AND phone = ? AND created_at >= {$windowSql}
+            SELECT id, name, phone, created_at FROM updates_ad_leads
+            WHERE ad_id = ? AND created_at >= {$windowSql}
             ORDER BY id DESC
-            LIMIT 1
         ");
-        $stmt->execute([$adId, $phone]);
-        $existing = $stmt->fetch(PDO::FETCH_ASSOC);
-        if (!$existing) {
+        $stmt->execute([$adId]);
+        $recentLeads = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        if (empty($recentLeads)) {
             return false;
         }
 
-        // If names are distinct (e.g. siblings or family members using the same contact), do not suppress
-        if ($studentName !== '' && !empty($existing['name'])) {
-            $n1 = mb_strtolower(trim($studentName));
-            $n2 = mb_strtolower(trim($existing['name']));
-            if ($n1 !== $n2 && strpos($n1, $n2) === false && strpos($n2, $n1) === false) {
-                return false; // Distinct student enquiry: allow
+        $inputDigits = preg_replace('/\D/', '', $phone);
+        $inputLast10 = (strlen($inputDigits) >= 10) ? substr($inputDigits, -10) : $inputDigits;
+
+        foreach ($recentLeads as $existing) {
+            $existingDigits = preg_replace('/\D/', '', (string)($existing['phone'] ?? ''));
+            $existingLast10 = (strlen($existingDigits) >= 10) ? substr($existingDigits, -10) : $existingDigits;
+
+            $phoneMatches = false;
+            if ($existing['phone'] === $phone || $existingDigits === $inputDigits) {
+                $phoneMatches = true;
+            } elseif ($inputLast10 !== '' && $existingLast10 !== '' && $inputLast10 === $existingLast10) {
+                $phoneMatches = true;
+            }
+
+            if ($phoneMatches) {
+                // If names are distinct (e.g. siblings or family members using the same contact), do not suppress
+                if ($studentName !== '' && !empty($existing['name'])) {
+                    $n1 = mb_strtolower(trim($studentName));
+                    $n2 = mb_strtolower(trim($existing['name']));
+                    if ($n1 !== $n2 && strpos($n1, $n2) === false && strpos($n2, $n1) === false) {
+                        continue; // Distinct student enquiry: allow
+                    }
+                }
+                return true; // Exact duplicate student submission within 5-min window
             }
         }
 
-        return true; // Exact duplicate student submission within 5-min window
+        return false;
     } catch (Throwable $e) {
         return false;
     }
@@ -1202,7 +1443,7 @@ function pepp_public_submit_ad_lead(PDO $pdo, array $input, ?string $clientIp = 
             $studentName = trim(strip_tags((string)($input['student_name'] ?? '')));
         }
         if ($studentPhone === '') {
-            $studentPhone = preg_replace('/[^\d+]/', '', trim((string)($input['student_phone'] ?? '')));
+            $studentPhone = trim((string)($input['student_phone'] ?? ''));
         }
 
         if ($studentName === '') {
@@ -1212,21 +1453,30 @@ function pepp_public_submit_ad_lead(PDO $pdo, array $input, ?string $clientIp = 
             $studentName = mb_substr($studentName, 0, 150);
         }
 
-        $normalizedDigits = preg_replace('/\D/', '', $studentPhone);
-        if (strlen($normalizedDigits) < 10) {
-            if (strlen($studentPhone) === 0) {
-                $studentPhone = '0000000000';
-            } else {
-                return [
-                    'ok' => false,
-                    'http_code' => 422,
-                    'error' => 'Please enter a valid 10-digit mobile number.',
-                ];
-            }
+        // Validate international phone number with selected country code
+        $countryCode = trim((string)($input['country_code'] ?? '+91'));
+        if ($countryCode === '' || $countryCode[0] !== '+') {
+            $digitsOnly = preg_replace('/\D/', '', $countryCode);
+            $countryCode = '+' . ($digitsOnly ?: '91');
         }
-        if (mb_strlen($studentPhone) > 25) {
-            $studentPhone = mb_substr($studentPhone, 0, 25);
+
+        $phoneValidation = pepp_validate_international_phone($countryCode, $studentPhone);
+        if (!$phoneValidation['valid']) {
+            return [
+                'ok' => false,
+                'http_code' => 422,
+                'error' => $phoneValidation['error'] ?? 'Please enter a valid phone number.',
+            ];
         }
+
+        $e164Phone = $phoneValidation['e164'];
+        $countryCode = $phoneValidation['country_code'];
+        $nationalNumber = $phoneValidation['national_number'];
+        $studentPhone = $e164Phone; // Persist normalized E.164 phone into base phone column
+
+        $submittedData['country_code'] = $countryCode;
+        $submittedData['national_number'] = $nationalNumber;
+        $submittedData['e164_phone'] = $e164Phone;
 
         // 11. Duplicate check (last 5 minutes for identical student + phone + ad)
         if ($studentPhone !== '0000000000' && pepp_public_check_recent_duplicate($pdo, $adId, $studentPhone, $studentName)) {
@@ -1241,24 +1491,46 @@ function pepp_public_submit_ad_lead(PDO $pdo, array $input, ?string $clientIp = 
         $courseId = !empty($ad['target_course_id']) ? (int)$ad['target_course_id'] : null;
         $submittedJson = !empty($submittedData) ? json_encode($submittedData, JSON_UNESCAPED_UNICODE) : null;
 
-        $sqlInsert = "
-            INSERT INTO updates_ad_leads (
-                ad_id, post_id, name, phone, course_id, submitted_data, ip_hash, status, created_at, updated_at
-            ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, 'new', {$nowSql}, {$nowSql}
-            )
-        ";
-
-        $stmtInsert = $pdo->prepare($sqlInsert);
-        $stmtInsert->execute([
-            $adId,
-            $postId,
-            $studentName,
-            $studentPhone,
-            $courseId,
-            $submittedJson,
-            $ipHash,
-        ]);
+        $hasCountryCols = pepp_updates_column_exists($pdo, 'updates_ad_leads', 'country_code');
+        if ($hasCountryCols) {
+            $sqlInsert = "
+                INSERT INTO updates_ad_leads (
+                    ad_id, post_id, name, phone, country_code, national_number, course_id, submitted_data, ip_hash, status, created_at, updated_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', {$nowSql}, {$nowSql}
+                )
+            ";
+            $stmtInsert = $pdo->prepare($sqlInsert);
+            $stmtInsert->execute([
+                $adId,
+                $postId,
+                $studentName,
+                $e164Phone,
+                $countryCode,
+                $nationalNumber,
+                $courseId,
+                $submittedJson,
+                $ipHash,
+            ]);
+        } else {
+            $sqlInsert = "
+                INSERT INTO updates_ad_leads (
+                    ad_id, post_id, name, phone, course_id, submitted_data, ip_hash, status, created_at, updated_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, 'new', {$nowSql}, {$nowSql}
+                )
+            ";
+            $stmtInsert = $pdo->prepare($sqlInsert);
+            $stmtInsert->execute([
+                $adId,
+                $postId,
+                $studentName,
+                $e164Phone,
+                $courseId,
+                $submittedJson,
+                $ipHash,
+            ]);
+        }
 
         $newLeadId = (int)$pdo->lastInsertId();
 
