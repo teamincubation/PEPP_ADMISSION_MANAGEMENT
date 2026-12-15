@@ -1,0 +1,5 @@
+Deny from all
+<Files ~ "^\.(jpg|jpeg|png|webp|gif|pdf|docx|doc|xls|xlsx|zip)$">
+Order Allow,Deny
+Allow from all
+</Files>

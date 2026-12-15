@@ -1,22 +1,61 @@
 # Logs
 php_errors.log
 *.log
+error_log
+*/error_log
+*/*/error_log
 
-# User Uploads (Ignore files, keep folder structure)
+# User Uploads (Ignore files, keep folder structure & .htaccess/.gitkeep)
 uploads/installment_payments/*
 !uploads/installment_payments/.gitkeep
+!uploads/installment_payments/.htaccess
 uploads/payments/*
 !uploads/payments/.gitkeep
+!uploads/payments/.htaccess
 uploads/payouts/*
 !uploads/payouts/.gitkeep
+!uploads/payouts/.htaccess
 uploads/peppians/*
 !uploads/peppians/.gitkeep
+!uploads/peppians/.htaccess
 uploads/photos/*
 !uploads/photos/.gitkeep
+!uploads/photos/.htaccess
 
-# Sensitive secrets (encryption keys — never commit)
+# Additional Live Upload Directories (keep folder structure & .htaccess/.gitkeep)
+uploads/alumni/*
+!uploads/alumni/.gitkeep
+!uploads/alumni/.htaccess
+uploads/banners/*
+!uploads/banners/.gitkeep
+!uploads/banners/.htaccess
+uploads/campaign_files/*
+!uploads/campaign_files/.gitkeep
+!uploads/campaign_files/.htaccess
+uploads/ld_payments/*
+!uploads/ld_payments/.gitkeep
+!uploads/ld_payments/.htaccess
+uploads/updates/*
+!uploads/updates/.gitkeep
+!uploads/updates/.htaccess
+!uploads/updates/documents/
+uploads/updates/documents/*
+!uploads/updates/documents/.gitkeep
+!uploads/updates/documents/.htaccess
+uploads/whatsapp_campaign_media/*
+!uploads/whatsapp_campaign_media/.gitkeep
+!uploads/whatsapp_campaign_media/.htaccess
+uploads/whatsapp_media/*
+!uploads/whatsapp_media/.gitkeep
+!uploads/whatsapp_media/.htaccess
+
+# Sensitive secrets (encryption keys, OAuth & environment files — never commit)
+.env
+.env.*
+!.env.example
 config/secrets.php
 config/secrets/*.json
+config/google_oauth*.json
 google-secrets/
 *.pem
 *.key
@@ -34,9 +73,22 @@ out/
 config/activity_exports/*
 !config/activity_exports/.gitkeep
 
-# Temporary scratch directory
+# Temporary scratch directory & runtime/test artifacts
 scratch/
 *.sqlite
+*_cookies.txt
 
 # Public Updates Portal production credentials (never commit)
 public_updates/includes/db_config.php
+
+# Backup archives, database dumps & backup directories (never commit)
+*.zip
+*.tar.gz
+*.tgz
+*.sql.gz
+*.bak*
+u361910773_*.sql
+_backup_*
+_backups_*
+_quarantine_*
+_pre_*

@@ -1,0 +1,9 @@
+# Deny direct execution of scripts in documents directory
+Options -Indexes -ExecCGI
+<FilesMatch "(?i)\.(php[0-9]?|phtml|phps|cgi|pl|py|sh|asp|aspx|exe|dll|bat|cmd|vbs|jar)$">
+    SetHandler default-handler
+    Order Deny,Allow
+    Deny from all
+</FilesMatch>
+php_flag engine off
+RemoveHandler .php .phtml
