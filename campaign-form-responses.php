@@ -19,6 +19,8 @@ if (!has_form_access($pdo, $admin_username, $form_id)) {
     die("<div style='padding:2rem; font-family:sans-serif; text-align:center; color:#ef4444;'><h2>Access Denied</h2><p>You do not have permission to view responses for this form.</p></div>");
 }
 
+$can_convert_to_leads = can_access('campaigns') && can_access('leads') && (!function_exists('can_admin_edit') || can_admin_edit());
+
 $page_title  = htmlspecialchars($form['title']) . ' — Responses';
 $page_sub    = 'Review and export user submissions for this campaign';
 $active_page = 'campaigns';
@@ -121,7 +123,7 @@ if (isset($_GET['action']) && $_GET['action'] === 'load_detail') {
             <div style="display:flex; flex-direction:column; align-items:flex-end; gap:6px; font-size:0.8rem; color:var(--text-muted);">
                 <?php if (!empty($sub['is_converted_lead'])): ?>
                     <span class="badge green" style="padding:5px 12px; font-size:0.78rem; font-weight:700;"><i class="fas fa-user-check"></i> Converted to Lead</span>
-                <?php else: ?>
+                <?php elseif ($can_convert_to_leads): ?>
                     <button type="button" class="btn btn-sm" onclick="openConvertLeadsModal(<?php echo $sub_id; ?>)" style="background:#16a34a; color:#fff; border:none; padding:5px 12px; font-size:0.75rem; font-weight:700; border-radius:8px;"><i class="fas fa-user-plus"></i> Convert to Lead</button>
                 <?php endif; ?>
                 <span><i class="fas fa-clock" style="color:var(--accent);"></i> <?php echo date('d M Y, h:i A', strtotime($sub['submitted_at'])); ?></span>
@@ -719,7 +721,9 @@ include 'includes/admin_nav.php';
         
         <!-- Bulk Action Wrapper -->
         <div id="bulk-actions" style="display:none; gap:10px; align-items:center;">
+            <?php if ($can_convert_to_leads): ?>
             <button class="btn btn-secondary" style="padding:0.6rem 1.1rem; border-radius:12px; border-color:#16a34a; color:#16a34a; background:rgba(22, 163, 74, 0.08);" onclick="openConvertLeadsModal()"><i class="fas fa-user-plus"></i> Convert to Leads (<span id="bulk-convert-count">0</span>)</button>
+            <?php endif; ?>
             <button class="btn btn-secondary" style="padding:0.6rem 1.1rem; border-radius:12px; border-color:#ef4444; color:#ef4444;" onclick="bulkDelete()"><i class="fas fa-trash-can"></i> Delete (<span id="bulk-count">0</span>)</button>
             
             <div class="export-dropdown">
@@ -840,7 +844,7 @@ include 'includes/admin_nav.php';
                             <button type="button" class="btn btn-sm btn-soft-blue" onclick="viewResponseDetail(<?php echo $s['id']; ?>)" title="View Details"><i class="fas fa-eye"></i></button>
                             <?php if (!empty($s['is_converted_lead'])): ?>
                                 <span class="badge green" style="padding:4px 8px; font-size:0.75rem; font-weight:700;" title="Already Converted to Lead"><i class="fas fa-user-check"></i> Converted</span>
-                            <?php else: ?>
+                            <?php elseif ($can_convert_to_leads): ?>
                                 <button type="button" class="btn btn-sm" onclick="openConvertLeadsModal(<?php echo $s['id']; ?>)" style="background:rgba(22, 163, 74, 0.12); color:#16a34a; border:1px solid rgba(22, 163, 74, 0.25);" title="Convert to Lead"><i class="fas fa-user-plus"></i></button>
                             <?php endif; ?>
                             <button type="button" class="btn btn-sm btn-soft-red" onclick="openDeleteModal(<?php echo $s['id']; ?>)" title="Delete Submission"><i class="fas fa-trash-can"></i></button>
@@ -955,6 +959,8 @@ include 'includes/admin_nav.php';
 <script>
     var pendingDeleteSubId = null;
     var formId = <?php echo $form_id; ?>;
+    var csrfToken = <?php echo json_encode(csrf_token(), JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT); ?>;
+    var canConvertToLeads = <?php echo $can_convert_to_leads ? 'true' : 'false'; ?>;
 
     // Handles toggling individual menus
     function toggleDropdown(id) {
@@ -1139,6 +1145,7 @@ include 'includes/admin_nav.php';
     var targetConvertSubIds = [];
 
     function openConvertLeadsModal(singleSubId) {
+        if (!canConvertToLeads) return;
         if (singleSubId) {
             targetConvertSubIds = [singleSubId];
         } else {
@@ -1154,7 +1161,11 @@ include 'includes/admin_nav.php';
         }
 
         document.getElementById('convert-count-label').textContent = targetConvertSubIds.length;
-        document.getElementById('convert-results-box').style.display = 'none';
+        var resultsBox = document.getElementById('convert-results-box');
+        if (resultsBox) {
+            resultsBox.textContent = '';
+            resultsBox.style.display = 'none';
+        }
         openModal('convert-leads-modal');
     }
 
@@ -1163,6 +1174,7 @@ include 'includes/admin_nav.php';
     }
 
     function submitConvertLeads() {
+        if (!canConvertToLeads) return;
         var course = document.getElementById('convert-course-select').value;
         if (!course) {
             alert('Please select a course to assign leads to.');
@@ -1178,9 +1190,13 @@ include 'includes/admin_nav.php';
         fd.append('form_id', formId);
         fd.append('course_name', course);
         fd.append('sub_ids', targetConvertSubIds.join(','));
+        fd.append('csrf_token', csrfToken);
 
         fetch('api/campaign-forms.php', {
             method: 'POST',
+            headers: {
+                'X-CSRF-Token': csrfToken
+            },
             body: fd
         })
         .then(r => r.json())
@@ -1190,22 +1206,47 @@ include 'includes/admin_nav.php';
 
             if (res.success) {
                 var box = document.getElementById('convert-results-box');
+                box.textContent = '';
                 box.style.display = 'block';
-                
-                var html = '<div style="color:#16a34a; font-weight:700; margin-bottom:4px;"><i class="fas fa-circle-check"></i> ' + res.converted + ' lead(s) created successfully!</div>';
-                if (res.skipped > 0) {
-                    html += '<div style="color:#eab308; font-weight:600;"><i class="fas fa-triangle-exclamation"></i> ' + res.skipped + ' skipped.</div>';
-                }
-                if (res.errors && res.errors.length > 0) {
-                    html += '<ul style="margin-top:6px; padding-left:18px; color:#ef4444;">';
-                    res.errors.forEach(err => {
-                        html += '<li>' + err + '</li>';
-                    });
-                    html += '</ul>';
-                }
-                box.innerHTML = html;
 
-                if (res.converted > 0 && res.skipped === 0) {
+                var convertedCount = Number(res.converted) || 0;
+                var skippedCount = Number(res.skipped) || 0;
+
+                var okDiv = document.createElement('div');
+                okDiv.style.color = '#16a34a';
+                okDiv.style.fontWeight = '700';
+                okDiv.style.marginBottom = '4px';
+                var okIcon = document.createElement('i');
+                okIcon.className = 'fas fa-circle-check';
+                okDiv.appendChild(okIcon);
+                okDiv.appendChild(document.createTextNode(' ' + String(convertedCount) + ' lead(s) created successfully!'));
+                box.appendChild(okDiv);
+
+                if (skippedCount > 0) {
+                    var skipDiv = document.createElement('div');
+                    skipDiv.style.color = '#eab308';
+                    skipDiv.style.fontWeight = '600';
+                    var skipIcon = document.createElement('i');
+                    skipIcon.className = 'fas fa-triangle-exclamation';
+                    skipDiv.appendChild(skipIcon);
+                    skipDiv.appendChild(document.createTextNode(' ' + String(skippedCount) + ' skipped.'));
+                    box.appendChild(skipDiv);
+                }
+
+                if (Array.isArray(res.errors) && res.errors.length > 0) {
+                    var ul = document.createElement('ul');
+                    ul.style.marginTop = '6px';
+                    ul.style.paddingLeft = '18px';
+                    ul.style.color = '#ef4444';
+                    res.errors.forEach(function(err) {
+                        var li = document.createElement('li');
+                        li.textContent = String(err == null ? '' : err);
+                        ul.appendChild(li);
+                    });
+                    box.appendChild(ul);
+                }
+
+                if (convertedCount > 0 && skippedCount === 0) {
                     setTimeout(function() {
                         closeConvertLeadsModal();
                     }, 1800);
@@ -1223,6 +1264,7 @@ include 'includes/admin_nav.php';
 </script>
 
 <!-- Convert Registrations to Leads Modal -->
+<?php if ($can_convert_to_leads): ?>
 <div class="modal-backdrop" id="convert-leads-modal">
     <div class="modal" style="max-width:460px; width:92%;">
         <div class="modal-head">
@@ -1252,5 +1294,6 @@ include 'includes/admin_nav.php';
         </div>
     </div>
 </div>
+<?php endif; ?>
 
 <?php include 'includes/admin_footer.php'; ?>

@@ -305,6 +305,8 @@ include 'includes/admin_nav.php';
 </div>
 
 <script>
+    var csrfToken = <?php echo json_encode(csrf_token(), JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT); ?>;
+
     function copyLink(link, btn) {
         var protocol = window.location.protocol;
         var fullUrl = protocol + '//' + link;
@@ -327,9 +329,13 @@ include 'includes/admin_nav.php';
         var fd = new FormData();
         fd.append('action', 'duplicate');
         fd.append('id', id);
+        fd.append('csrf_token', csrfToken);
         
         fetch('api/campaign-forms.php', {
             method: 'POST',
+            headers: {
+                'X-CSRF-Token': csrfToken
+            },
             body: fd
         })
         .then(r => r.json())
@@ -352,9 +358,13 @@ include 'includes/admin_nav.php';
         fd.append('action', 'archive');
         fd.append('id', id);
         fd.append('archive', archive);
+        fd.append('csrf_token', csrfToken);
         
         fetch('api/campaign-forms.php', {
             method: 'POST',
+            headers: {
+                'X-CSRF-Token': csrfToken
+            },
             body: fd
         })
         .then(r => r.json())
@@ -378,9 +388,13 @@ include 'includes/admin_nav.php';
         var fd = new FormData();
         fd.append('action', 'delete');
         fd.append('id', id);
+        fd.append('csrf_token', csrfToken);
         
         fetch('api/campaign-forms.php', {
             method: 'POST',
+            headers: {
+                'X-CSRF-Token': csrfToken
+            },
             body: fd
         })
         .then(r => r.json())
@@ -481,7 +495,7 @@ include 'includes/admin_nav.php';
         const formData = new FormData();
         formData.append('action', 'save_form_access');
         formData.append('form_id', formId);
-        formData.append('csrf_token', '<?php echo csrf_token(); ?>');
+        formData.append('csrf_token', csrfToken);
         adminIds.forEach(id => {
             formData.append('admin_ids[]', id);
         });
@@ -490,7 +504,8 @@ include 'includes/admin_nav.php';
             method: 'POST',
             body: formData,
             headers: {
-                'X-Requested-With': 'XMLHttpRequest'
+                'X-Requested-With': 'XMLHttpRequest',
+                'X-CSRF-Token': csrfToken
             }
         })
         .then(r => r.json())

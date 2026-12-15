@@ -1,10 +1,102 @@
 <?php
-session_start();
+if (session_status() === PHP_SESSION_NONE) {
+    $isSecure = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+             || (!empty($_SERVER['SERVER_PORT']) && (int)$_SERVER['SERVER_PORT'] === 443);
+    if (!headers_sent()) {
+        session_set_cookie_params([
+            'lifetime' => 0,
+            'path'     => '/',
+            'domain'   => '',
+            'secure'   => $isSecure,
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ]);
+    }
+    session_start();
+}
 require_once 'config/database.php';
 require_once 'includes/peppian_notify.php'; // For sending confirmation and notification emails
+require_once __DIR__ . '/includes/campaign_form_url_helper.php';
+
+function f_is_safe_https_url(string $url): bool {
+    return campaign_form_is_valid_https_url($url, false);
+}
+
+function f_is_safe_banner_image(string $url): bool {
+    return campaign_form_is_valid_banner_image($url);
+}
+
+/**
+ * Server-side password gate brute-force throttling (IP-scoped temp lockfile + session bucket).
+ * Requires no new DB table/migration; uses flock() for atomic reads/updates.
+ */
+function f_password_rl_bucket_path(int $formId, string $ip): string {
+    $dir = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'pepp_form_pw_rl';
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0700, true);
+    }
+    return $dir . DIRECTORY_SEPARATOR . 'rl_' . hash('sha256', "form:{$formId}|ip:{$ip}") . '.json';
+}
+
+function f_password_rl_check_and_update(int $formId, string $ip, string $mode, int $maxAttempts = 5, int $windowSeconds = 900): array {
+    $now = time();
+    $cutoff = $now - $windowSeconds;
+    $sessKey = 'form_pass_attempts_' . $formId;
+    $sessAttempts = array_values(array_filter((array)($_SESSION[$sessKey] ?? []), static function ($ts) use ($cutoff) {
+        return is_int($ts) && $ts > $cutoff;
+    }));
+
+    $path = f_password_rl_bucket_path($formId, $ip);
+    $ipAttempts = [];
+    $fp = @fopen($path, 'c+');
+    if ($fp !== false) {
+        if (@flock($fp, LOCK_EX)) {
+            $raw = stream_get_contents($fp);
+            $decoded = is_string($raw) && $raw !== '' ? json_decode($raw, true) : [];
+            if (is_array($decoded)) {
+                $ipAttempts = array_values(array_filter($decoded, static function ($ts) use ($cutoff) {
+                    return is_int($ts) && $ts > $cutoff;
+                }));
+            }
+            if ($mode === 'record_fail') {
+                $ipAttempts[] = $now;
+                $sessAttempts[] = $now;
+            } elseif ($mode === 'clear') {
+                $ipAttempts = [];
+                $sessAttempts = [];
+            }
+            if ($mode === 'record_fail' || $mode === 'clear') {
+                ftruncate($fp, 0);
+                rewind($fp);
+                fwrite($fp, json_encode($ipAttempts));
+                fflush($fp);
+            }
+            @flock($fp, LOCK_UN);
+        }
+        fclose($fp);
+    } else {
+        if ($mode === 'record_fail') {
+            $sessAttempts[] = $now;
+        } elseif ($mode === 'clear') {
+            $sessAttempts = [];
+        }
+    }
+
+    $_SESSION[$sessKey] = $sessAttempts;
+    $effectiveCount = max(count($ipAttempts), count($sessAttempts));
+    $allOldest = array_merge($ipAttempts, $sessAttempts);
+    $retryAfter = !empty($allOldest) ? max(1, ($windowSeconds - ($now - min($allOldest)))) : $windowSeconds;
+
+    return [
+        'blocked' => ($effectiveCount >= $maxAttempts),
+        'count' => $effectiveCount,
+        'retry_after' => $retryAfter,
+    ];
+}
 
 function render_public_notice($title, $message, $icon = 'fa-clock', $badge_text = 'Notice', $form = null) {
-    $banner = $form['banner_image'] ?? '';
+    $rawBanner = (string)($form['banner_image'] ?? '');
+    $banner = campaign_form_resolve_banner_for_render($rawBanner);
     ?>
     <!DOCTYPE html>
     <html lang="en">
@@ -235,18 +327,50 @@ try {
 
     // Access control checks
     $requires_password = !empty($form['password']);
-    $unlocked = isset($_SESSION['form_unlocked_' . $form_id]) && $_SESSION['form_unlocked_' . $form_id] === true;
+    if ($requires_password && !headers_sent()) {
+        header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+        header('Pragma: no-cache');
+        header('Expires: 0');
+    }
+    // Unlock is bound to the current password hash, so changing/re-enabling the password re-locks the form
+    $pw_fp = $requires_password ? hash('sha256', $form['password']) : '';
+    $unlocked = $requires_password && isset($_SESSION['form_unlocked_' . $form_id]) && $_SESSION['form_unlocked_' . $form_id] === $pw_fp;
+
+    if ($requires_password && empty($_SESSION['form_pass_csrf_' . $form_id])) {
+        $_SESSION['form_pass_csrf_' . $form_id] = bin2hex(random_bytes(32));
+    }
 
     $requires_email_verification = ($form['is_public'] == 0 && !empty($form['allowed_emails']));
     $email_verified = isset($_SESSION['form_email_verified_' . $form_id]) ? $_SESSION['form_email_verified_' . $form_id] : null;
 
-    // Handle password submission
+    // Handle password submission (CSRF + server-side brute-force throttle before password_verify)
     if ($requires_password && !$unlocked && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['form_pass'])) {
-        if (password_verify($_POST['form_pass'], $form['password'])) {
-            $_SESSION['form_unlocked_' . $form_id] = true;
-            $unlocked = true;
+        $postedPassCsrf = $_POST['form_pass_csrf'] ?? '';
+        $expectedPassCsrf = $_SESSION['form_pass_csrf_' . $form_id] ?? '';
+        if (!is_string($postedPassCsrf) || $postedPassCsrf === '' || !is_string($expectedPassCsrf) || $expectedPassCsrf === '' || !hash_equals($expectedPassCsrf, $postedPassCsrf)) {
+            http_response_code(403);
+            $pass_error = "Invalid or expired security token. Please reload the page and try again.";
         } else {
-            $pass_error = "Invalid password. Please try again.";
+            $rlState = f_password_rl_check_and_update((int)$form_id, (string)$ip, 'check');
+            if ($rlState['blocked']) {
+                http_response_code(429);
+                if (!headers_sent()) {
+                    header('Retry-After: ' . (int)$rlState['retry_after']);
+                }
+                $retryMins = max(1, (int)ceil($rlState['retry_after'] / 60));
+                $pass_error = "Too many failed password attempts. Please wait {$retryMins} minute(s) and try again.";
+            } else {
+                $submittedPass = is_string($_POST['form_pass']) ? $_POST['form_pass'] : '';
+                if (password_verify($submittedPass, $form['password'])) {
+                    f_password_rl_check_and_update((int)$form_id, (string)$ip, 'clear');
+                    $_SESSION['form_unlocked_' . $form_id] = $pw_fp;
+                    $_SESSION['form_pass_csrf_' . $form_id] = bin2hex(random_bytes(32));
+                    $unlocked = true;
+                } else {
+                    f_password_rl_check_and_update((int)$form_id, (string)$ip, 'record_fail');
+                    $pass_error = "Invalid password. Please try again.";
+                }
+            }
         }
     }
 
@@ -280,16 +404,18 @@ try {
             }
 
             if ($allowed) {
-                // Send simple numeric code
-                $code = rand(100000, 999999);
+                // Generate CSPRNG 6-digit verification code with expiry and attempt tracking
+                $code = (string)random_int(100000, 999999);
                 $_SESSION['email_verify_code_' . $form_id] = $code;
                 $_SESSION['email_verify_target_' . $form_id] = $email;
+                $_SESSION['email_verify_expires_' . $form_id] = time() + 600;
+                $_SESSION['email_verify_attempts_' . $form_id] = 0;
                 
                 $subject = "Verification Code for " . $form['title'];
                 $heading = "Your Access Verification Code";
-                $body = "<p>Please use the following verification code to access the custom campaign form <strong>{$form['title']}</strong>:</p>
+                $body = "<p>Please use the following verification code to access the custom campaign form <strong>" . htmlspecialchars($form['title'], ENT_QUOTES, 'UTF-8') . "</strong>:</p>
                          <h2 style='font-size:28px;letter-spacing:2px;color:#E8980C;text-align:center;'>{$code}</h2>
-                         <p>If you did not request this, please ignore this email.</p>";
+                         <p>This code expires in 10 minutes. If you did not request this, please ignore this email.</p>";
                 peppian_send_email_general($email, $subject, $heading, $body);
                 $verification_sent = true;
             } else {
@@ -300,15 +426,35 @@ try {
         }
     }
 
-    // Verify OTP code
+    // Verify OTP code (strict constant-time comparison, expiry, and attempt cap)
     if ($requires_email_verification && !$email_verified && $_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['otp_code'])) {
-        $code = trim($_POST['otp_code']);
-        if ($code == $_SESSION['email_verify_code_' . $form_id]) {
+        $code = trim(is_string($_POST['otp_code']) ? $_POST['otp_code'] : '');
+        $expectedOtp = (string)($_SESSION['email_verify_code_' . $form_id] ?? '');
+        $otpExpires = (int)($_SESSION['email_verify_expires_' . $form_id] ?? 0);
+        $otpAttempts = (int)($_SESSION['email_verify_attempts_' . $form_id] ?? 0);
+
+        if ($expectedOtp === '' || ($otpExpires > 0 && time() > $otpExpires)) {
+            unset($_SESSION['email_verify_code_' . $form_id], $_SESSION['email_verify_expires_' . $form_id], $_SESSION['email_verify_attempts_' . $form_id]);
+            $otp_error = "Verification code has expired. Please request a new code.";
+        } elseif ($otpAttempts >= 5) {
+            unset($_SESSION['email_verify_code_' . $form_id], $_SESSION['email_verify_expires_' . $form_id], $_SESSION['email_verify_attempts_' . $form_id]);
+            http_response_code(429);
+            $otp_error = "Too many incorrect verification attempts. Please request a new code.";
+        } elseif ($code !== '' && hash_equals($expectedOtp, $code)) {
             $_SESSION['form_email_verified_' . $form_id] = $_SESSION['email_verify_target_' . $form_id];
             $email_verified = $_SESSION['email_verify_target_' . $form_id];
+            unset($_SESSION['email_verify_code_' . $form_id], $_SESSION['email_verify_expires_' . $form_id], $_SESSION['email_verify_attempts_' . $form_id]);
         } else {
-            $otp_error = "Incorrect verification code. Please try again.";
-            $verification_sent = true; // keep showing OTP box
+            $otpAttempts++;
+            $_SESSION['email_verify_attempts_' . $form_id] = $otpAttempts;
+            if ($otpAttempts >= 5) {
+                unset($_SESSION['email_verify_code_' . $form_id], $_SESSION['email_verify_expires_' . $form_id], $_SESSION['email_verify_attempts_' . $form_id]);
+                http_response_code(429);
+                $otp_error = "Too many incorrect verification attempts. Please request a new code.";
+            } else {
+                $otp_error = "Incorrect verification code. Please try again.";
+                $verification_sent = true; // keep showing OTP box
+            }
         }
     }
 
@@ -333,7 +479,9 @@ try {
         }
 
         // Validate CSRF
-        if (!isset($_POST['csrf_token']) || $_POST['csrf_token'] !== ($_SESSION['form_csrf_' . $form_id] ?? '')) {
+        $subCsrf = is_string($_POST['csrf_token'] ?? null) ? $_POST['csrf_token'] : '';
+        $expSubCsrf = (string)($_SESSION['form_csrf_' . $form_id] ?? '');
+        if ($subCsrf === '' || $expSubCsrf === '' || !hash_equals($expSubCsrf, $subCsrf)) {
             $errors[] = "Invalid security token. Please reload and try again.";
         }
 
@@ -532,12 +680,13 @@ try {
     // CSRF token generation
     $_SESSION['form_csrf_' . $form_id] = bin2hex(random_bytes(32));
 
-} catch (Exception $e) {
+} catch (Throwable $e) {
     if (isset($pdo) && $pdo->inTransaction()) {
         $pdo->rollBack();
     }
+    error_log("Public campaign form f.php error: " . $e->getMessage());
     http_response_code(500);
-    die("<h3>An error occurred: " . htmlspecialchars($e->getMessage()) . "</h3>");
+    die("<h3>An unexpected error occurred while loading this form. Please try again later.</h3>");
 }
 
 // Submissions/Integrations Helper
@@ -628,10 +777,12 @@ function dispatch_integrations($pdo, $form, $submission_id, $answers, $responden
     $og_host = $_SERVER['HTTP_HOST'] ?? 'pepplearning.com';
     $og_current_url = $og_protocol . '://' . $og_host . $_SERVER['REQUEST_URI'];
     
+    $safe_banner_image = campaign_form_resolve_banner_for_render((string)($form['banner_image'] ?? ''));
+    $safe_whatsapp_link = f_is_safe_https_url((string)($form['whatsapp_group_link'] ?? '')) ? trim((string)$form['whatsapp_group_link']) : '';
     $og_banner = '';
-    if (!empty($form['banner_image'])) {
-        $og_banner = $form['banner_image'];
-        if (strpos($og_banner, 'http://') !== 0 && strpos($og_banner, 'https://') !== 0) {
+    if ($safe_banner_image !== '') {
+        $og_banner = $safe_banner_image;
+        if (stripos($og_banner, 'https://') !== 0) {
             $og_banner = $og_protocol . '://' . $og_host . '/admissions/' . ltrim($og_banner, '/');
         }
     } else {
@@ -1168,8 +1319,8 @@ function dispatch_integrations($pdo, $form, $submission_id, $answers, $responden
 
 <div class="container">
     <div class="card">
-        <?php if (!empty($form['banner_image'])): ?>
-            <img src="<?php echo htmlspecialchars($form['banner_image']); ?>" class="form-banner-img" alt="<?php echo htmlspecialchars($form['title']); ?> Banner">
+        <?php if ($safe_banner_image !== ''): ?>
+            <img src="<?php echo htmlspecialchars($safe_banner_image, ENT_QUOTES, 'UTF-8'); ?>" class="form-banner-img" alt="<?php echo htmlspecialchars($form['title'], ENT_QUOTES, 'UTF-8'); ?> Banner">
         <?php endif; ?>
         
         <?php if ($submitted): ?>
@@ -1181,22 +1332,23 @@ function dispatch_integrations($pdo, $form, $submission_id, $answers, $responden
                 <h1><?php echo htmlspecialchars($form['thank_you_title'] ?: 'Thank You!'); ?></h1>
                 <p><?php echo nl2br(htmlspecialchars($form['thank_you_text'] ?: 'Your response has been recorded.')); ?></p>
                 
-                <?php if (($form['auto_redirect_whatsapp'] ?? 0) == 1 && !empty($form['whatsapp_group_link'])): ?>
+                <?php if (($form['auto_redirect_whatsapp'] ?? 0) == 1 && $safe_whatsapp_link !== ''): ?>
                     <div style="background:rgba(37, 211, 102, 0.12); border:1.5px solid rgba(37, 211, 102, 0.35); border-radius:16px; padding:1.5rem; margin-top:1.5rem; text-align:center;">
                         <i class="fab fa-whatsapp" style="font-size:3rem; color:#25D366; margin-bottom:0.5rem; display:block;"></i>
                         <h3 style="font-weight:800; font-size:1.15rem; margin-bottom:0.4rem; color:var(--text-color);">Joining Official WhatsApp Group</h3>
                         <p style="font-size:0.9rem; color:var(--text-muted); margin-bottom:1.2rem;">You are being automatically redirected to join our WhatsApp group in <strong id="wa-countdown" style="color:#25D366; font-size:1.3rem;">3</strong> seconds.</p>
-                        <a href="<?php echo htmlspecialchars($form['whatsapp_group_link']); ?>" class="btn" style="background:#25D366; color:#ffffff; font-weight:800; border:none; display:inline-flex; align-items:center; justify-content:center; gap:8px; padding:0.8rem 1.8rem; text-decoration:none;"><i class="fab fa-whatsapp"></i> Join WhatsApp Group Now</a>
+                        <a href="<?php echo htmlspecialchars($safe_whatsapp_link, ENT_QUOTES, 'UTF-8'); ?>" class="btn" style="background:#25D366; color:#ffffff; font-weight:800; border:none; display:inline-flex; align-items:center; justify-content:center; gap:8px; padding:0.8rem 1.8rem; text-decoration:none;"><i class="fab fa-whatsapp"></i> Join WhatsApp Group Now</a>
                     </div>
                     <script>
                         var secondsLeft = 3;
+                        var waRedirectUrl = <?php echo json_encode($safe_whatsapp_link, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT); ?>;
                         var waInterval = setInterval(function() {
                             secondsLeft--;
                             var countEl = document.getElementById('wa-countdown');
                             if (countEl) countEl.textContent = secondsLeft;
                             if (secondsLeft <= 0) {
                                 clearInterval(waInterval);
-                                window.location.href = "<?php echo htmlspecialchars($form['whatsapp_group_link']); ?>";
+                                window.location.href = waRedirectUrl;
                             }
                         }, 1000);
                     </script>
@@ -1227,6 +1379,7 @@ function dispatch_integrations($pdo, $form, $submission_id, $answers, $responden
             <?php endif; ?>
             
             <form method="POST" action="">
+                <input type="hidden" name="form_pass_csrf" value="<?php echo htmlspecialchars($_SESSION['form_pass_csrf_' . $form_id] ?? '', ENT_QUOTES, 'UTF-8'); ?>">
                 <div class="form-group">
                     <label>Enter Password</label>
                     <input type="password" name="form_pass" class="input-control" required placeholder="Type the access password">

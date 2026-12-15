@@ -1,19 +1,44 @@
 <?php
-session_start();
 header('Content-Type: application/json');
+@ini_set('display_errors', '0');
 
-// Check if user is logged in
+require_once '../config/database.php';
+require_once '../includes/auth.php';
+require_once __DIR__ . '/../includes/campaign_form_url_helper.php';
+
+// Check if user is logged in (auth.php configures session cookie params, starts session,
+// and returns 401 JSON for HTTP API calls; this explicit check also guards CLI invocations)
 if (!isset($_SESSION['admin_logged_in']) || $_SESSION['admin_logged_in'] !== true) {
+    http_response_code(401);
     echo json_encode(['success' => false, 'message' => 'Unauthorized access']);
     exit();
 }
 
-require_once '../config/database.php';
-require_once '../includes/auth.php';
-
 if (!can_access('campaigns')) {
+    http_response_code(403);
     echo json_encode(['success' => false, 'message' => 'Forbidden access']);
     exit();
+}
+
+function campaign_forms_require_post_and_csrf(): void {
+    if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
+        http_response_code(405);
+        echo json_encode(['success' => false, 'message' => 'Method not allowed. Use POST.']);
+        exit();
+    }
+    if (!csrf_verify()) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Invalid or expired security token. Please refresh and try again.']);
+        exit();
+    }
+}
+
+function campaign_forms_is_valid_https_url(string $url): bool {
+    return campaign_form_is_valid_https_url($url, false);
+}
+
+function campaign_forms_is_valid_banner_image(string $url): bool {
+    return campaign_form_is_valid_banner_image($url);
 }
 
 $action = $_REQUEST['action'] ?? '';
@@ -53,9 +78,11 @@ try {
 
     if ($action === 'save_form_access') {
         if (!is_super_admin()) {
+            http_response_code(403);
             echo json_encode(['success' => false, 'message' => 'Only superadmin can modify access.']);
             exit();
         }
+        campaign_forms_require_post_and_csrf();
 
         $form_id = (int)($_POST['form_id'] ?? 0);
         $admin_ids = (array)($_POST['admin_ids'] ?? []);
@@ -99,9 +126,11 @@ try {
 
     if ($action === 'save_form') {
         if (!can_access('campaign-form-edit')) {
+            http_response_code(403);
             echo json_encode(['success' => false, 'message' => 'Access denied. You do not have permission to modify forms.']);
             exit();
         }
+        campaign_forms_require_post_and_csrf();
         $data = json_decode(file_get_contents('php://input'), true);
         if (!$data) {
             // fallback to $_POST if json_decode fails
@@ -110,6 +139,7 @@ try {
 
         $form_id = (int)($data['id'] ?? 0);
         if ($form_id > 0 && !has_form_access($pdo, $admin_username, $form_id)) {
+            http_response_code(403);
             echo json_encode(['success' => false, 'message' => 'Access denied. You do not have permission to modify this form.']);
             exit();
         }
@@ -124,13 +154,37 @@ try {
         $limit_per_user = (int)($data['limit_per_user'] ?? 0);
         $submission_limit = (int)($data['submission_limit'] ?? 0);
         $password = null;
-        if (!empty($data['password'])) {
-            $password = password_hash($data['password'], PASSWORD_DEFAULT);
-        } elseif (isset($data['password_kept']) && $data['password_kept'] === true && $form_id > 0) {
-            // Keep old password
-            $stmt = $pdo->prepare("SELECT password FROM campaign_forms WHERE id = ?");
-            $stmt->execute([$form_id]);
-            $password = $stmt->fetchColumn();
+        if (array_key_exists('password', $data) && $data['password'] !== null && !is_string($data['password'])) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'message' => 'Invalid password value.']);
+            exit();
+        }
+        $new_pw = isset($data['password']) && is_string($data['password']) ? $data['password'] : '';
+        $has_pw_mode = array_key_exists('password_protection', $data);
+        $pw_mode = $has_pw_mode ? $data['password_protection'] : null; // 'on' | 'off' | null (legacy absent/null only)
+        if ($pw_mode !== null && (!is_string($pw_mode) || ($pw_mode !== 'on' && $pw_mode !== 'off'))) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'message' => 'Invalid password protection setting. Expected "on" or "off".']);
+            exit();
+        }
+        if ($pw_mode === 'off') {
+            // Explicit OFF: remove protection regardless of any password value sent
+            $password = null;
+        } else {
+            if ($new_pw !== '') {
+                $password = password_hash($new_pw, PASSWORD_DEFAULT);
+            } elseif ($form_id > 0 && ($pw_mode === 'on' || (isset($data['password_kept']) && $data['password_kept'] === true))) {
+                // Keep existing hash (blank field = keep, never remove)
+                $stmt = $pdo->prepare("SELECT password FROM campaign_forms WHERE id = ?");
+                $stmt->execute([$form_id]);
+                $existing_pw = $stmt->fetchColumn();
+                $password = ($existing_pw !== false && $existing_pw !== '') ? $existing_pw : null;
+            }
+            if ($pw_mode === 'on' && empty($password)) {
+                http_response_code(400);
+                echo json_encode(['success' => false, 'message' => 'Password protection is ON: please enter a password.']);
+                exit();
+            }
         }
         
         $theme = trim($data['theme'] ?? 'default');
@@ -142,8 +196,19 @@ try {
         $confirmation_email_subject = trim($data['confirmation_email_subject'] ?? '');
         $confirmation_email_body = trim($data['confirmation_email_body'] ?? '');
         $auto_redirect_whatsapp = isset($data['auto_redirect_whatsapp']) ? (int)$data['auto_redirect_whatsapp'] : 0;
-        $whatsapp_group_link = trim($data['whatsapp_group_link'] ?? '');
-        $banner_image = trim($data['banner_image'] ?? '');
+        $whatsapp_group_link = trim((string)($data['whatsapp_group_link'] ?? ''));
+        $banner_image = trim((string)($data['banner_image'] ?? ''));
+
+        if ($whatsapp_group_link !== '' && !campaign_forms_is_valid_https_url($whatsapp_group_link)) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'message' => 'Invalid WhatsApp group link. Only valid https:// URLs are permitted.']);
+            exit();
+        }
+        if ($banner_image !== '' && !campaign_forms_is_valid_banner_image($banner_image)) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'message' => 'Invalid banner image path or URL. Use an uploaded banner under uploads/banners/ or a valid https:// URL.']);
+            exit();
+        }
         
         $fields = $data['fields'] ?? [];
 
@@ -299,9 +364,11 @@ try {
 
     if ($action === 'duplicate') {
         if (!can_access('campaign-form-edit')) {
+            http_response_code(403);
             echo json_encode(['success' => false, 'message' => 'Access denied. You do not have permission to duplicate forms.']);
             exit();
         }
+        campaign_forms_require_post_and_csrf();
         $id = (int)($_POST['id'] ?? 0);
         if ($id <= 0) {
             echo json_encode(['success' => false, 'message' => 'Invalid Form ID']);
@@ -319,6 +386,7 @@ try {
         }
 
         if (!has_form_access($pdo, $admin_username, $id)) {
+            http_response_code(403);
             echo json_encode(['success' => false, 'message' => 'Access denied. You do not have permission to duplicate this form.']);
             exit();
         }
@@ -391,9 +459,11 @@ try {
 
     if ($action === 'delete') {
         if (!can_access('campaign-form-edit')) {
+            http_response_code(403);
             echo json_encode(['success' => false, 'message' => 'Access denied. You do not have permission to delete forms.']);
             exit();
         }
+        campaign_forms_require_post_and_csrf();
         $id = (int)($_POST['id'] ?? 0);
         if ($id <= 0) {
             echo json_encode(['success' => false, 'message' => 'Invalid Form ID']);
@@ -401,6 +471,7 @@ try {
         }
 
         if (!has_form_access($pdo, $admin_username, $id)) {
+            http_response_code(403);
             echo json_encode(['success' => false, 'message' => 'Access denied. You do not have permission to delete this form.']);
             exit();
         }
@@ -424,9 +495,11 @@ try {
 
     if ($action === 'archive') {
         if (!can_access('campaign-form-edit')) {
+            http_response_code(403);
             echo json_encode(['success' => false, 'message' => 'Access denied. You do not have permission to archive/restore forms.']);
             exit();
         }
+        campaign_forms_require_post_and_csrf();
         $id = (int)($_POST['id'] ?? 0);
         $archive = isset($_POST['archive']) ? (int)$_POST['archive'] : 1;
 
@@ -436,6 +509,7 @@ try {
         }
 
         if (!has_form_access($pdo, $admin_username, $id)) {
+            http_response_code(403);
             echo json_encode(['success' => false, 'message' => 'Access denied. You do not have permission to archive this form.']);
             exit();
         }
@@ -458,12 +532,36 @@ try {
     }
 
     if ($action === 'convert_to_leads') {
-        $course_name = trim($_POST['course_name'] ?? '');
+        if (!can_access('leads')) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'message' => 'Access denied. Both Campaigns and Leads permissions are required to convert submissions to leads.']);
+            exit();
+        }
+        if (function_exists('can_admin_edit') && !can_admin_edit()) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'message' => 'Access denied. Edit permission is required to convert submissions to leads.']);
+            exit();
+        }
+        campaign_forms_require_post_and_csrf();
+        $course_name = trim((string)($_POST['course_name'] ?? ''));
         $sub_ids_raw = $_POST['sub_ids'] ?? [];
         if (is_string($sub_ids_raw)) {
             $sub_ids_raw = explode(',', $sub_ids_raw);
         }
         $sub_ids = array_map('intval', array_filter((array)$sub_ids_raw));
+
+        $req_form_id = (int)($_POST['form_id'] ?? 0);
+        if ($req_form_id > 0 && !has_form_access($pdo, $admin_username, $req_form_id)) {
+            http_response_code(403);
+            echo json_encode([
+                'success' => false,
+                'converted' => 0,
+                'skipped' => count($sub_ids),
+                'message' => 'Access denied. You do not have permission to access this form.',
+                'errors' => ['Access Denied to Form.']
+            ]);
+            exit();
+        }
 
         if (empty($course_name)) {
             echo json_encode(['success' => false, 'message' => 'Please select a course to assign leads to.']);
@@ -476,9 +574,17 @@ try {
 
         $converted_count = 0;
         $skipped_count = 0;
+        $access_denied_count = 0;
         $errors = [];
 
         foreach ($sub_ids as $sub_id) {
+            // Reset per-iteration respondent state so no data can carry over between submissions
+            $name = 'Respondent';
+            $email = '';
+            $phone = '';
+            $whatsapp = '';
+            $location = '';
+
             // Fetch submission
             $stmt = $pdo->prepare("SELECT * FROM campaign_form_submissions WHERE id = ?");
             $stmt->execute([$sub_id]);
@@ -491,18 +597,12 @@ try {
 
             if (!has_form_access($pdo, $admin_username, $sub['form_id'])) {
                 $skipped_count++;
+                $access_denied_count++;
                 $errors[] = "Submission #{$sub_id}: Access Denied to Form.";
                 continue;
             }
 
-            // Check if submission is already converted
-            if (!empty($sub['is_converted_lead'])) {
-                $skipped_count++;
-                $errors[] = "Submission #{$sub_id} ({$name}) skipped: Already converted to Lead previously.";
-                continue;
-            }
-
-            // Fetch answers
+            // Fetch answers for current submission before already-converted check so $name belongs strictly to this row
             $stmt = $pdo->prepare("
                 SELECT a.answer_text, f.label, f.type, f.field_name 
                 FROM campaign_form_answers a
@@ -512,32 +612,33 @@ try {
             $stmt->execute([$sub_id]);
             $answers = $stmt->fetchAll();
 
-            $name = '';
-            $email = '';
-            $phone = '';
-            $whatsapp = '';
-            $location = '';
-
+            $resolved_name = '';
             foreach ($answers as $ans) {
-                $txt = trim($ans['answer_text']);
-                $lbl = strtolower(trim($ans['label']));
-                $ftype = $ans['type'];
+                $txt = trim((string)($ans['answer_text'] ?? ''));
+                $lbl = strtolower(trim((string)($ans['label'] ?? '')));
+                $ftype = (string)($ans['type'] ?? '');
 
                 if ($ftype === 'whatsapp' || strpos($lbl, 'whatsapp') !== false) {
-                    if (empty($whatsapp)) $whatsapp = $txt;
+                    if ($whatsapp === '') $whatsapp = $txt;
                 } elseif ($ftype === 'phone' || strpos($lbl, 'phone') !== false || strpos($lbl, 'mobile') !== false || strpos($lbl, 'contact') !== false) {
-                    if (empty($phone)) $phone = $txt;
+                    if ($phone === '') $phone = $txt;
                 } elseif ($ftype === 'email' || strpos($lbl, 'email') !== false) {
-                    if (empty($email)) $email = $txt;
+                    if ($email === '') $email = $txt;
                 } elseif ($ftype === 'location' || strpos($lbl, 'place') !== false || strpos($lbl, 'address') !== false || strpos($lbl, 'city') !== false || strpos($lbl, 'location') !== false) {
-                    if (empty($location)) $location = $txt;
+                    if ($location === '') $location = $txt;
                 } elseif ($ftype === 'short_text' || strpos($lbl, 'name') !== false) {
-                    if (empty($name) && strpos($lbl, 'name') !== false) $name = $txt;
+                    if ($resolved_name === '' && strpos($lbl, 'name') !== false) $resolved_name = $txt;
                 }
             }
 
-            if (empty($name)) {
-                $name = $sub['respondent_identifier'] ?: 'Anonymous Respondent';
+            $ident = trim((string)($sub['respondent_identifier'] ?? ''));
+            $name = $resolved_name !== '' ? $resolved_name : ($ident !== '' ? $ident : 'Respondent');
+
+            // Check if submission is already converted
+            if (!empty($sub['is_converted_lead'])) {
+                $skipped_count++;
+                $errors[] = "Submission #{$sub_id} ({$name}) skipped: Already converted to Lead previously.";
+                continue;
             }
 
             // Fallback: Use Phone number if WhatsApp number is missing
@@ -585,15 +686,28 @@ try {
 
                 $converted_count++;
                 $pdo->commit();
-            } catch (Exception $e) {
+            } catch (Throwable $e) {
                 if ($pdo->inTransaction()) {
                     $pdo->rollBack();
                 }
+                error_log("campaign-forms convert_to_leads error for submission #{$sub_id}: " . $e->getMessage());
                 $skipped_count++;
-                $errors[] = "Submission #{$sub_id} ({$name}) error: " . $e->getMessage();
+                $errors[] = "Submission #{$sub_id} could not be converted due to a server error.";
             } finally {
                 releaseLeadLock($pdo, $clean_number, $course_name);
             }
+        }
+
+        if ($converted_count === 0 && $access_denied_count > 0 && $access_denied_count === count($sub_ids)) {
+            http_response_code(403);
+            echo json_encode([
+                'success' => false,
+                'converted' => 0,
+                'skipped' => $skipped_count,
+                'message' => 'Access denied. You do not have permission to access the selected form submission(s).',
+                'errors' => $errors
+            ]);
+            exit();
         }
 
         log_admin_activity($pdo, $admin_username, 'registrations_converted_to_leads', "Converted {$converted_count} registration submission(s) to leads for course '{$course_name}' (Skipped/Duplicate: {$skipped_count})");
@@ -609,37 +723,209 @@ try {
 
     if ($action === 'upload_banner') {
         if (!can_access('campaign-form-edit')) {
+            http_response_code(403);
             echo json_encode(['success' => false, 'message' => 'Access denied. You do not have permission to upload banner images.']);
             exit();
         }
-        if (!isset($_FILES['banner_file']) || $_FILES['banner_file']['error'] !== UPLOAD_ERR_OK) {
+        campaign_forms_require_post_and_csrf();
+
+        if (!isset($_FILES['banner_file']) || !is_array($_FILES['banner_file']) || is_array($_FILES['banner_file']['name'] ?? null)) {
+            http_response_code(400);
             echo json_encode(['success' => false, 'message' => 'No image file uploaded or upload error occurred.']);
             exit();
         }
 
         $file = $_FILES['banner_file'];
-        $ext = strtolower(pathinfo($file['name'], PATHINFO_EXTENSION));
-        $allowed = ['jpg', 'jpeg', 'png', 'webp', 'gif'];
+        $uploadErr = $file['error'] ?? UPLOAD_ERR_NO_FILE;
+        if ($uploadErr === UPLOAD_ERR_INI_SIZE || $uploadErr === UPLOAD_ERR_FORM_SIZE) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'message' => 'Image file size exceeds 5MB limit.']);
+            exit();
+        }
+        if ($uploadErr !== UPLOAD_ERR_OK) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'message' => 'No image file uploaded or upload error occurred.']);
+            exit();
+        }
 
-        if (!in_array($ext, $allowed, true)) {
+        $origName = (string)($file['name'] ?? '');
+        $origFullPath = (string)($file['full_path'] ?? '');
+        $hasBadName = (
+            $origName === ''
+            || strpos($origName, "\0") !== false
+            || strpos($origName, '/') !== false
+            || strpos($origName, '\\') !== false
+            || strpos($origName, '..') !== false
+            || $origName[0] === '.'
+        );
+        $hasBadFullPath = (
+            $origFullPath !== ''
+            && (
+                strpos($origFullPath, "\0") !== false
+                || strpos($origFullPath, '/') !== false
+                || strpos($origFullPath, '\\') !== false
+                || strpos($origFullPath, '..') !== false
+                || $origFullPath[0] === '.'
+            )
+        );
+        if ($hasBadName || $hasBadFullPath) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'message' => 'Invalid filename.']);
+            exit();
+        }
+
+        // Reject executable / script / dangerous extensions anywhere in the filename
+        if (preg_match('/\.(php\d*|phtml|phar|cgi|pl|py|sh|exe|bat|cmd|js|mjs|svg|html?|xhtml|htaccess)(\.|$)/i', $origName)) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'message' => 'Executable or unsupported file types are not permitted.']);
+            exit();
+        }
+
+        $ext = strtolower(pathinfo($origName, PATHINFO_EXTENSION));
+        $allowedMimes = [
+            'image/jpeg' => ['exts' => ['jpg', 'jpeg'], 'imagetype' => IMAGETYPE_JPEG, 'canonical' => 'jpg'],
+            'image/png'  => ['exts' => ['png'],         'imagetype' => IMAGETYPE_PNG,  'canonical' => 'png'],
+            'image/webp' => ['exts' => ['webp'],        'imagetype' => IMAGETYPE_WEBP, 'canonical' => 'webp'],
+            'image/gif'  => ['exts' => ['gif'],         'imagetype' => IMAGETYPE_GIF,  'canonical' => 'gif'],
+        ];
+        $allowedExts = ['jpg', 'jpeg', 'png', 'webp', 'gif'];
+
+        if (!in_array($ext, $allowedExts, true)) {
+            http_response_code(400);
             echo json_encode(['success' => false, 'message' => 'Invalid image format. Allowed: JPG, PNG, WEBP, GIF.']);
             exit();
         }
 
-        if ($file['size'] > 5 * 1024 * 1024) {
+        $tmpPath = (string)($file['tmp_name'] ?? '');
+        if ($tmpPath === '' || !is_uploaded_file($tmpPath)) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'message' => 'Invalid file upload source.']);
+            exit();
+        }
+
+        $maxSize = 5 * 1024 * 1024;
+        $actualSize = @filesize($tmpPath);
+        if ($actualSize === false || $actualSize <= 0) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'message' => 'Uploaded image file is empty.']);
+            exit();
+        }
+        if ($actualSize > $maxSize || ((int)($file['size'] ?? 0)) > $maxSize) {
+            http_response_code(400);
             echo json_encode(['success' => false, 'message' => 'Image file size exceeds 5MB limit.']);
             exit();
         }
 
-        $dir = '../uploads/banners/';
-        if (!is_dir($dir)) {
-            mkdir($dir, 0755, true);
+        // Server-side MIME inspection (fail closed if fileinfo unavailable)
+        if (!function_exists('finfo_open')) {
+            http_response_code(500);
+            echo json_encode(['success' => false, 'message' => 'Image validation service unavailable.']);
+            exit();
+        }
+        $finfo = @finfo_open(FILEINFO_MIME_TYPE);
+        $detectedMime = $finfo ? @finfo_file($finfo, $tmpPath) : false;
+        if ($finfo) {
+            @finfo_close($finfo);
+        }
+        if (!is_string($detectedMime) || !isset($allowedMimes[$detectedMime])) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'message' => 'Unsupported or invalid image MIME type.']);
+            exit();
         }
 
-        $filename = 'banner_' . uniqid() . '.' . $ext;
-        $target = $dir . $filename;
+        $mimeMeta = $allowedMimes[$detectedMime];
+        if (!in_array($ext, $mimeMeta['exts'], true)) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'message' => 'File extension does not match actual image content.']);
+            exit();
+        }
 
-        if (move_uploaded_file($file['tmp_name'], $target)) {
+        // Verify real image headers & dimensions match detected MIME
+        $imgInfo = @getimagesize($tmpPath);
+        if (
+            $imgInfo === false
+            || empty($imgInfo[0])
+            || empty($imgInfo[1])
+            || (int)($imgInfo[2] ?? 0) !== $mimeMeta['imagetype']
+        ) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'message' => 'Uploaded file is not a valid image.']);
+            exit();
+        }
+
+        // Enforce maximum image dimensions and total pixel count before further processing
+        $imgWidth = (int)$imgInfo[0];
+        $imgHeight = (int)$imgInfo[1];
+        $maxImgWidth = 8000;
+        $maxImgHeight = 8000;
+        $maxImgPixels = 40000000; // 40 megapixels
+        if ($imgWidth > $maxImgWidth || $imgHeight > $maxImgHeight || ($imgWidth * $imgHeight) > $maxImgPixels) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'message' => 'Image dimensions exceed maximum allowed limits (8000x8000, 40MP).']);
+            exit();
+        }
+
+        // Reject polyglot files containing embedded PHP tags
+        $rawBytes = @file_get_contents($tmpPath);
+        if ($rawBytes === false || preg_match('/<\?(?:php|=)/i', $rawBytes)) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'message' => 'Disallowed active script content detected in uploaded file.']);
+            exit();
+        }
+
+        // Resolve upload directory strictly under admissions/uploads/banners without symlink escape
+        $admissionsRoot = realpath(__DIR__ . '/..');
+        if ($admissionsRoot === false) {
+            http_response_code(500);
+            echo json_encode(['success' => false, 'message' => 'Failed to resolve upload storage directory.']);
+            exit();
+        }
+        $uploadsRoot = $admissionsRoot . DIRECTORY_SEPARATOR . 'uploads';
+        if (is_link($uploadsRoot) || (!is_dir($uploadsRoot) && !@mkdir($uploadsRoot, 0755, false))) {
+            http_response_code(500);
+            echo json_encode(['success' => false, 'message' => 'Failed to initialize upload storage directory.']);
+            exit();
+        }
+        $realUploads = realpath($uploadsRoot);
+        if ($realUploads === false || $realUploads !== $admissionsRoot . DIRECTORY_SEPARATOR . 'uploads') {
+            http_response_code(500);
+            echo json_encode(['success' => false, 'message' => 'Invalid upload storage directory configuration.']);
+            exit();
+        }
+
+        $bannersDir = $realUploads . DIRECTORY_SEPARATOR . 'banners';
+        if (is_link($bannersDir) || (!is_dir($bannersDir) && !@mkdir($bannersDir, 0755, false))) {
+            http_response_code(500);
+            echo json_encode(['success' => false, 'message' => 'Failed to initialize banner storage directory.']);
+            exit();
+        }
+        $realBannersDir = realpath($bannersDir);
+        if ($realBannersDir === false || $realBannersDir !== $realUploads . DIRECTORY_SEPARATOR . 'banners') {
+            http_response_code(500);
+            echo json_encode(['success' => false, 'message' => 'Invalid banner storage directory configuration.']);
+            exit();
+        }
+
+        // Defensive .htaccess in banners directory to prevent script execution and MIME sniffing
+        $bannersHtaccess = $realBannersDir . DIRECTORY_SEPARATOR . '.htaccess';
+        if (!file_exists($bannersHtaccess)) {
+            @file_put_contents(
+                $bannersHtaccess,
+                "Options -Indexes\n<IfModule mod_headers.c>\n    Header set X-Content-Type-Options \"nosniff\"\n</IfModule>\n<FilesMatch \"(?i)\\.(php\\d*|phtml|phar|pl|py|jsp|asp|sh|cgi)$\">\n    Require all denied\n</FilesMatch>\n"
+            );
+        }
+
+        // Safe cryptographically random filename using canonical extension from validated MIME
+        $filename = 'banner_' . bin2hex(random_bytes(16)) . '.' . $mimeMeta['canonical'];
+        $target = $realBannersDir . DIRECTORY_SEPARATOR . $filename;
+        if (dirname($target) !== $realBannersDir || file_exists($target) || is_link($target)) {
+            http_response_code(500);
+            echo json_encode(['success' => false, 'message' => 'Failed to allocate safe banner destination.']);
+            exit();
+        }
+
+        if (move_uploaded_file($tmpPath, $target)) {
+            @chmod($target, 0644);
             $public_url = 'uploads/banners/' . $filename;
 
             log_admin_activity($pdo, $admin_username, 'campaign_banner_uploaded', "Uploaded new campaign banner image: {$public_url}");
@@ -650,6 +936,7 @@ try {
                 'message' => 'Banner image uploaded successfully!'
             ]);
         } else {
+            http_response_code(500);
             echo json_encode(['success' => false, 'message' => 'Failed to save uploaded banner file.']);
         }
         exit();
@@ -657,9 +944,11 @@ try {
 
     echo json_encode(['success' => false, 'message' => 'Unknown action']);
 
-} catch (Exception $e) {
-    if ($pdo->inTransaction()) {
+} catch (Throwable $e) {
+    if (isset($pdo) && $pdo instanceof PDO && $pdo->inTransaction()) {
         $pdo->rollBack();
     }
-    echo json_encode(['success' => false, 'message' => 'Error: ' . $e->getMessage()]);
+    error_log("campaign-forms API error (action={$action}): " . $e->getMessage());
+    http_response_code(500);
+    echo json_encode(['success' => false, 'message' => 'An unexpected server error occurred. Please try again.']);
 }

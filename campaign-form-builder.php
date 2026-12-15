@@ -2,6 +2,7 @@
 require_once 'includes/auth.php';
 require_permission('campaign-form-edit');
 require_once 'config/database.php';
+require_once __DIR__ . '/includes/campaign_form_url_helper.php';
 
 $active_page = 'campaigns';
 $page_title  = 'Custom Form Builder';
@@ -27,8 +28,9 @@ if ($form_id > 0) {
         } else {
             $form_id = 0; // fallback to new form if not found
         }
-    } catch (Exception $e) {
-        $error_msg = "Database error: " . $e->getMessage();
+    } catch (Throwable $e) {
+        error_log("campaign-form-builder load error (form_id={$form_id}): " . $e->getMessage());
+        $error_msg = "Unable to load form settings due to a server error. Please try again.";
     }
 }
 
@@ -324,6 +326,12 @@ include 'includes/admin_nav.php';
         display: flex;
         gap: 6px;
     }
+
+    /* Scoped password field container visibility (overrides global admin-theme.css input display:block !important via container) */
+    #form-password-container[hidden],
+    #form-password-container.is-hidden {
+        display: none !important;
+    }
 </style>
 
 <!-- ── HEADER ACTIONS ── -->
@@ -389,8 +397,9 @@ include 'includes/admin_nav.php';
                         <i class="fas fa-circle-info" style="color:var(--accent);"></i> Recommended Banner Design: <strong>1200px width × 400px height</strong> (3:1 aspect ratio) or <strong>1200px width × 675px height</strong> (16:9 ratio). Max size: 5MB. Supported Formats: PNG, JPG, WEBP.
                     </div>
 
-                    <div id="banner-preview-box" style="margin-top:10px; display:<?php echo !empty($form_data['banner_image']) ? 'block' : 'none'; ?>;">
-                        <img id="banner-preview-img" src="<?php echo htmlspecialchars($form_data['banner_image'] ?? ''); ?>" style="max-height:140px; width:100%; object-fit:cover; border-radius:10px; border:1px solid var(--border);">
+                    <?php $safe_preview_banner = campaign_form_resolve_banner_for_render((string)($form_data['banner_image'] ?? '')); ?>
+                    <div id="banner-preview-box" style="margin-top:10px; display:<?php echo $safe_preview_banner !== '' ? 'block' : 'none'; ?>;">
+                        <img id="banner-preview-img" src="<?php echo htmlspecialchars($safe_preview_banner, ENT_QUOTES, 'UTF-8'); ?>" style="max-height:140px; width:100%; object-fit:cover; border-radius:10px; border:1px solid var(--border);">
                     </div>
                 </div>
             </div>
@@ -458,11 +467,51 @@ include 'includes/admin_nav.php';
                 </div>
 
                 <div class="field">
-                    <label>Form Access Password (Optional)</label>
-                    <input type="password" id="form-password" class="form-input" placeholder="Leave blank to keep current password, or enter new password">
-                    <?php if (!empty($form_data['password'])): ?>
-                        <small style="color:#16a34a; font-weight:700;"><i class="fas fa-check-circle"></i> Password protected</small>
-                    <?php endif; ?>
+                    <?php $pw_has = !empty($form_data['password']); ?>
+                    <label for="form-password-toggle">Password Protection</label>
+                    <select id="form-password-toggle" class="form-input" onchange="togglePasswordField(true)">
+                        <option value="off" <?php echo $pw_has ? '' : 'selected'; ?>>OFF</option>
+                        <option value="on" <?php echo $pw_has ? 'selected' : ''; ?>>ON</option>
+                    </select>
+                    <div id="form-password-container" class="<?php echo $pw_has ? '' : 'is-hidden'; ?>"<?php echo $pw_has ? '' : ' hidden'; ?> style="margin-top:6px; display:<?php echo $pw_has ? 'block' : 'none'; ?>;">
+                        <input type="password" id="form-password" class="form-input" autocomplete="new-password" placeholder="<?php echo $pw_has ? 'Leave blank to keep current password' : 'Enter a password'; ?>" oninput="onPasswordInput()"<?php echo $pw_has ? '' : ' disabled'; ?>>
+                        <?php if ($pw_has): ?>
+                            <small id="form-password-on-note" style="display:block; margin-top:4px; color:#16a34a; font-weight:700;"><i class="fas fa-check-circle"></i> Password protected (leave blank to keep current password)</small>
+                        <?php else: ?>
+                            <small id="form-password-on-note" style="display:block; margin-top:4px; color:var(--text-muted); font-weight:600;"><i class="fas fa-lock"></i> Enter a password to protect this form before saving.</small>
+                        <?php endif; ?>
+                    </div>
+                    <small id="form-password-off-note" style="display:<?php echo $pw_has ? 'none' : 'block'; ?>; margin-top:4px; color:#b45309; font-weight:700;"><i class="fas fa-unlock"></i> This form will no longer require a password.</small>
+                    <script>
+                    var initialPwMode = <?php echo $pw_has ? "'on'" : "'off'"; ?>;
+                    var passwordDirty = false;
+                    function togglePasswordField(isUserAction) {
+                        var on = document.getElementById('form-password-toggle').value === 'on';
+                        var container = document.getElementById('form-password-container');
+                        var pw = document.getElementById('form-password');
+                        if (container) {
+                            container.hidden = !on;
+                            container.style.display = on ? 'block' : 'none';
+                            if (container.classList) {
+                                container.classList.toggle('is-hidden', !on);
+                            }
+                        }
+                        pw.style.display = on ? '' : 'none';
+                        pw.disabled = !on;
+                        if (!on) { pw.value = ''; }
+                        document.getElementById('form-password-off-note').style.display = on ? 'none' : 'block';
+                        var onNote = document.getElementById('form-password-on-note');
+                        if (onNote) { onNote.style.display = on ? 'block' : 'none'; }
+                        if (isUserAction) {
+                            passwordDirty = (document.getElementById('form-password-toggle').value !== initialPwMode) || (pw.value !== '');
+                        }
+                    }
+                    function onPasswordInput() {
+                        var pw = document.getElementById('form-password');
+                        passwordDirty = (document.getElementById('form-password-toggle').value !== initialPwMode) || (pw.value !== '');
+                    }
+                    togglePasswordField(false);
+                    </script>
                 </div>
 
                 <div class="field">
@@ -687,6 +736,7 @@ include 'includes/admin_nav.php';
 <script>
     var formId = <?php echo $form_id; ?>;
     var formFields = <?php echo json_encode($js_fields); ?>;
+    var csrfToken = <?php echo json_encode(csrf_token(), JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT); ?>;
     var selectedFieldId = null;
     var hasChanges = false;
     var slugUnique = true;
@@ -708,9 +758,9 @@ include 'includes/admin_nav.php';
             }
         }, 30000);
 
-        // Warn before leaving unsaved changes
+        // Warn before leaving unsaved changes (including unsaved password protection changes)
         window.addEventListener('beforeunload', function(e) {
-            if (hasChanges) {
+            if (hasChanges || passwordDirty) {
                 var confirmationMessage = 'You have unsaved changes in the form builder. Are you sure you want to leave?';
                 (e || window.event).returnValue = confirmationMessage;
                 return confirmationMessage;
@@ -1125,17 +1175,28 @@ include 'includes/admin_nav.php';
             fields: formFields
         };
 
+        var pwMode = document.getElementById('form-password-toggle').value;
         var pass = document.getElementById('form-password').value;
-        if (pass) {
-            payload.password = pass;
+        if (isAutosave) {
+            // Never silently wipe or commit an unsaved password toggle/input during 30s background autosave
+            if (initialPwMode === 'on') {
+                payload.password_protection = 'on';
+                payload.password_kept = true;
+            } else {
+                payload.password_protection = 'off';
+            }
         } else {
-            payload.password_kept = true; // flag API to keep existing pw if set
+            payload.password_protection = pwMode;
+            if (pwMode === 'on') {
+                if (pass) { payload.password = pass; } else { payload.password_kept = true; }
+            }
         }
 
         fetch('api/campaign-forms.php?action=save_form', {
             method: 'POST',
             headers: {
-                'Content-Type': 'application/json'
+                'Content-Type': 'application/json',
+                'X-CSRF-Token': csrfToken
             },
             body: jsonStringifyCustom(payload)
         })
@@ -1145,7 +1206,13 @@ include 'includes/admin_nav.php';
             document.getElementById('autosave-indicator').style.display = 'none';
             if (res.success) {
                 formId = res.id;
-                hasChanges = false;
+                if (!isAutosave) {
+                    initialPwMode = pwMode;
+                    passwordDirty = false;
+                    hasChanges = false;
+                } else {
+                    hasChanges = false;
+                }
                 
                 document.getElementById('saved-indicator').style.display = 'inline-block';
                 setTimeout(() => {
@@ -1179,6 +1246,7 @@ include 'includes/admin_nav.php';
         var fd = new FormData();
         fd.append('action', 'upload_banner');
         fd.append('banner_file', file);
+        fd.append('csrf_token', csrfToken);
 
         var lbl = document.getElementById('btn-upload-banner-label');
         var originalHtml = '<i class="fas fa-upload"></i> Upload Image<input type="file" accept="image/*" style="display:none;" onchange="uploadBannerFile(this)">';
@@ -1186,6 +1254,9 @@ include 'includes/admin_nav.php';
 
         fetch('api/campaign-forms.php', {
             method: 'POST',
+            headers: {
+                'X-CSRF-Token': csrfToken
+            },
             body: fd
         })
         .then(r => r.json())
@@ -1208,10 +1279,42 @@ include 'includes/admin_nav.php';
     function previewBannerImage(url) {
         var box = document.getElementById('banner-preview-box');
         var img = document.getElementById('banner-preview-img');
-        if (url && url.trim().length > 0) {
-            img.src = url.trim();
+        var clean = (url || '').trim();
+        var resolved = '';
+        if (clean && !/[\x00-\x1F\x7F\\"'<>`]/.test(clean) && clean.indexOf('..') === -1 && clean.indexOf('//') !== 0) {
+            if (/^https:\/\/[^\s@\/]+/i.test(clean) && !/[^\S ]/.test(clean)) {
+                resolved = clean.replace(/ /g, '%20');
+            } else if (!/[:;#]/.test(clean) && !/%(?:2e|2f|5c|00|0a|0d)/i.test(clean) && clean.indexOf('//') === -1) {
+                var qIdx = clean.indexOf('?');
+                var pPart = qIdx === -1 ? clean : clean.slice(0, qIdx);
+                var qPart = qIdx === -1 ? '' : clean.slice(qIdx + 1);
+                var qOk = (qIdx === -1) || /^[A-Za-z0-9_=&.\-]+$/.test(qPart);
+                if (qOk) {
+                    pPart = pPart.replace(/^(?:\.\/|\/?admissions\/|\/)/i, '');
+                    var dirs = ['uploads/updates/banners/', 'uploads/whatsapp_campaign_media/', 'uploads/campaign_files/', 'uploads/banners/', 'uploads/', 'assets/images/', 'assets/img/', 'images/'];
+                    if (pPart.toLowerCase() === 'logo.png') {
+                        resolved = 'logo.png' + (qPart ? '?' + qPart : '');
+                    } else {
+                        for (var i = 0; i < dirs.length; i++) {
+                            if (pPart.indexOf(dirs[i]) === 0) {
+                                var fn = pPart.slice(dirs[i].length);
+                                if (fn && fn.indexOf('/') === -1 && fn.charAt(0) !== '.'
+                                    && !/\.(php\d*|phtml|phar|cgi|pl|py|sh|exe|bat|cmd|js|mjs|svg|html?|xhtml|htaccess)(\.|$)/i.test(fn)
+                                    && /^[A-Za-z0-9](?:[A-Za-z0-9._\-\(\) ]|%20)*\.(jpg|jpeg|png|webp|gif)$/i.test(fn)) {
+                                    resolved = (dirs[i] + fn + (qPart ? '?' + qPart : '')).replace(/ /g, '%20');
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (resolved) {
+            img.src = resolved;
             box.style.display = 'block';
         } else {
+            img.removeAttribute('src');
             box.style.display = 'none';
         }
     }
