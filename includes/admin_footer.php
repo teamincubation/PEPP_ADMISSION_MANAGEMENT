@@ -4,13 +4,36 @@
 
 <?php if (isset($pdo) && function_exists('reminders_table_exists') && reminders_table_exists($pdo)):
     $footer_task_types = [];
-    try { $footer_task_types = task_types_get_all($pdo, true); } catch (Exception $e) {}
     $footer_admins = [];
-    try {
-        if (admins_table_exists($pdo)) {
-            $footer_admins = $pdo->query("SELECT username, full_name FROM admins WHERE status='active' ORDER BY full_name ASC, username ASC")->fetchAll(PDO::FETCH_ASSOC);
+    $footer_cur_script = basename($_SERVER['SCRIPT_NAME'] ?? '');
+    $footer_bypass_cache = (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST')
+        || in_array($footer_cur_script, ['task-reminders.php', 'admin-management.php'], true);
+    $footer_cache_key = ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) ?? 'db') . ':' . spl_object_id($pdo);
+    if (
+        !$footer_bypass_cache
+        && !empty($_SESSION['_pepp_footer_refs'])
+        && is_array($_SESSION['_pepp_footer_refs'])
+        && (time() - (int)($_SESSION['_pepp_footer_refs']['ts'] ?? 0)) < 30
+        && ($_SESSION['_pepp_footer_refs']['driver'] ?? '') === ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) ?? '')
+    ) {
+        $footer_task_types = $_SESSION['_pepp_footer_refs']['task_types'] ?? [];
+        $footer_admins = $_SESSION['_pepp_footer_refs']['admins'] ?? [];
+    } else {
+        try { $footer_task_types = task_types_get_all($pdo, true); } catch (Exception $e) {}
+        try {
+            if (admins_table_exists($pdo)) {
+                $footer_admins = $pdo->query("SELECT username, full_name FROM admins WHERE status='active' ORDER BY full_name ASC, username ASC")->fetchAll(PDO::FETCH_ASSOC);
+            }
+        } catch (Exception $e) {}
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            $_SESSION['_pepp_footer_refs'] = [
+                'ts' => time(),
+                'driver' => $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) ?? '',
+                'task_types' => $footer_task_types,
+                'admins' => $footer_admins,
+            ];
         }
-    } catch (Exception $e) {}
+    }
 ?>
 
 <!-- ── CREATE TASK REMINDER MODAL ── -->
@@ -840,69 +863,75 @@ function verifyAndTriggerDuePopup(taskId) {
         });
 }
 
+function applyTaskRemindersSummary(s) {
+    if (!s) return;
+    var badge = document.getElementById('task-reminders-badge');
+    var bellBtn = document.getElementById('task-reminders-bell-btn');
+
+    var totalPending = (s.pending_count || 0) + (s.in_progress_count || 0);
+    if (badge) {
+        badge.innerText = totalPending;
+        badge.style.display = totalPending > 0 ? 'block' : 'none';
+    }
+
+    if (bellBtn) {
+        if (s.due_count > 0 || s.overdue_count > 0) {
+            bellBtn.classList.add('has-due');
+        } else {
+            bellBtn.classList.remove('has-due');
+        }
+    }
+
+    // Update KPI cards if on task-reminders.php page
+    var kpiPend = document.getElementById('kpi-my-pending');
+    if (kpiPend) kpiPend.innerText = s.pending_count || 0;
+    var kpiOver = document.getElementById('kpi-my-overdue');
+    if (kpiOver) kpiOver.innerText = s.overdue_count || 0;
+    var kpiProg = document.getElementById('kpi-my-inprogress');
+    if (kpiProg) kpiProg.innerText = s.in_progress_count || 0;
+    var kpiAss = document.getElementById('kpi-assigned-by-me');
+    if (kpiAss) kpiAss.innerText = s.assigned_by_me_pending || 0;
+
+    // Update Sidebar Badges dynamically
+    var sideActionableBadge = document.getElementById('sidebar-task-actionable-badge');
+    if (sideActionableBadge) {
+        var actCount = s.actionable_count !== undefined ? s.actionable_count : totalPending;
+        sideActionableBadge.innerText = actCount;
+        sideActionableBadge.style.display = actCount > 0 ? 'inline-block' : 'none';
+    }
+    var sideCompletedBadge = document.getElementById('sidebar-task-completed-badge');
+    if (sideCompletedBadge) {
+        var compCount = s.unread_completions_count !== undefined ? s.unread_completions_count : 0;
+        sideCompletedBadge.innerText = compCount;
+        sideCompletedBadge.style.display = compCount > 0 ? 'inline-block' : 'none';
+    }
+
+    // Trigger authoritative due popups for unacknowledged due tasks
+    if (s.due_task_ids && s.due_task_ids.length > 0) {
+        var modal = document.getElementById('task-due-modal');
+        if (modal && !modal.classList.contains('open')) {
+            for (var i = 0; i < s.due_task_ids.length; i++) {
+                var dueId = s.due_task_ids[i];
+                if (!shownDueTaskPopups[dueId]) {
+                    verifyAndTriggerDuePopup(dueId);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Fetch unread completion notifications only when server summary indicates unread items exist
+    if ((s.new_notifications && s.new_notifications > 0) || (s.unread_completions_count && s.unread_completions_count > 0)) {
+        checkUnreadNotifications();
+    }
+}
+
 function updateTaskRemindersSummary() {
     fetch('api/task-reminders.php?action=get_summary')
         .then(function(res) { return res.json(); })
         .then(function(data) {
             if (!data.success || !data.summary) return;
-            var s = data.summary;
-            var badge = document.getElementById('task-reminders-badge');
-            var bellBtn = document.getElementById('task-reminders-bell-btn');
-
-            var totalPending = (s.pending_count || 0) + (s.in_progress_count || 0);
-            if (badge) {
-                badge.innerText = totalPending;
-                badge.style.display = totalPending > 0 ? 'block' : 'none';
-            }
-
-            if (bellBtn) {
-                if (s.due_count > 0 || s.overdue_count > 0) {
-                    bellBtn.classList.add('has-due');
-                } else {
-                    bellBtn.classList.remove('has-due');
-                }
-            }
-
-            // Update KPI cards if on task-reminders.php page
-            var kpiPend = document.getElementById('kpi-my-pending');
-            if (kpiPend) kpiPend.innerText = s.pending_count || 0;
-            var kpiOver = document.getElementById('kpi-my-overdue');
-            if (kpiOver) kpiOver.innerText = s.overdue_count || 0;
-            var kpiProg = document.getElementById('kpi-my-inprogress');
-            if (kpiProg) kpiProg.innerText = s.in_progress_count || 0;
-            var kpiAss = document.getElementById('kpi-assigned-by-me');
-            if (kpiAss) kpiAss.innerText = s.assigned_by_me_pending || 0;
-
-            // Update Sidebar Badges dynamically
-            var sideActionableBadge = document.getElementById('sidebar-task-actionable-badge');
-            if (sideActionableBadge) {
-                var actCount = s.actionable_count !== undefined ? s.actionable_count : totalPending;
-                sideActionableBadge.innerText = actCount;
-                sideActionableBadge.style.display = actCount > 0 ? 'inline-block' : 'none';
-            }
-            var sideCompletedBadge = document.getElementById('sidebar-task-completed-badge');
-            if (sideCompletedBadge) {
-                var compCount = s.unread_completions_count !== undefined ? s.unread_completions_count : 0;
-                sideCompletedBadge.innerText = compCount;
-                sideCompletedBadge.style.display = compCount > 0 ? 'inline-block' : 'none';
-            }
-
-            // Trigger authoritative due popups for unacknowledged due tasks
-            if (s.due_task_ids && s.due_task_ids.length > 0) {
-                var modal = document.getElementById('task-due-modal');
-                if (modal && !modal.classList.contains('open')) {
-                    for (var i = 0; i < s.due_task_ids.length; i++) {
-                        var dueId = s.due_task_ids[i];
-                        if (!shownDueTaskPopups[dueId]) {
-                            verifyAndTriggerDuePopup(dueId);
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // Check unread completion notifications
-            checkUnreadNotifications();
+            applyTaskRemindersSummary(data.summary);
         })
         .catch(function(e) {});
 }
@@ -1054,9 +1083,18 @@ function playAttentionBeep() {
     } catch(e) {}
 }
 
+window.__PEPP_INITIAL_TASK_SUMMARY = <?php echo json_encode($nav_task_summary ?? null); ?>;
 document.addEventListener('DOMContentLoaded', function() {
-    updateTaskRemindersSummary();
-    setInterval(updateTaskRemindersSummary, 50000); // 50s lightweight poll
+    if (window.__PEPP_INITIAL_TASK_SUMMARY) {
+        applyTaskRemindersSummary(window.__PEPP_INITIAL_TASK_SUMMARY);
+    } else {
+        updateTaskRemindersSummary();
+    }
+    setInterval(function() {
+        if (!document.hidden) {
+            updateTaskRemindersSummary();
+        }
+    }, 50000); // 50s lightweight poll when tab is visible
 });
 </script>
 <?php endif; /* reminders_table_exists */ ?>
@@ -1158,23 +1196,13 @@ function postponeReminder(id) {
 
     function getCookie(name) {
         var match = document.cookie.match(new RegExp('(^| )' + name + '=([^;]+)'));
-        if (match) return match[2];
+        if (match) return decodeURIComponent(match[2]);
         return null;
     }
 
-    latitude = getCookie('pepp_lat');
-    longitude = getCookie('pepp_lng');
-
-    if (!latitude && navigator.geolocation) {
-        navigator.geolocation.getCurrentPosition(function(pos) {
-            latitude = pos.coords.latitude;
-            longitude = pos.coords.longitude;
-            document.cookie = "pepp_lat=" + latitude + "; path=/; max-age=" + (86400 * 30);
-            document.cookie = "pepp_lng=" + longitude + "; path=/; max-age=" + (86400 * 30);
-        }, null, { timeout: 10000 });
-    }
-
     function sendHeartbeat(beacon) {
+        latitude = getCookie('pepp_lat');
+        longitude = getCookie('pepp_lng');
         var payload = {
             page: page,
             module: module,
@@ -1240,13 +1268,28 @@ function postponeReminder(id) {
         }, heartbeatInterval);
     }
 
-    sendHeartbeat(false);
+    // Initial presence & page_view are already recorded server-side by includes/auth.php
     startHeartbeat();
 
     window.addEventListener('pagehide', function() {
         sendHeartbeat(true);
     });
 })();
+<?php if (!empty($nav_needs_lazy_cron) && function_exists('csrf_token')): ?>
+window.addEventListener('load', function() {
+    setTimeout(function() {
+        if (document.hidden) return;
+        fetch('api/lazy-cron.php', {
+            method: 'POST',
+            headers: {
+                'X-Requested-With': 'XMLHttpRequest',
+                'X-CSRF-Token': <?php echo json_encode(csrf_token()); ?>
+            },
+            keepalive: true
+        }).catch(function() {});
+    }, 800);
+});
+<?php endif; ?>
 </script>
 
 <?php if (!empty($extra_scripts)) echo $extra_scripts; ?>

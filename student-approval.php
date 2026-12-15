@@ -3,6 +3,7 @@ require_once 'includes/auth.php';
 require_once 'config/database.php';
 require_permission('approvals');
 require_once 'includes/invoice_helper.php';
+require_once 'includes/avatar_helper.php';
 
 /* ════════════════════════════════════════════════════════════════
    AJAX ACTIONS: approve / reject / delete  (JSON responses)
@@ -346,7 +347,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 $stats = ['pending_count' => 0, 'approved_count' => 0, 'rejected_count' => 0, 'total_count' => 0];
 $pending_students = [];
 $payment_accounts = [];
+$student_lead_map = [];
+$alumni_redemption_map = [];
 $load_error = '';
+
+$appr_page     = max(1, (int)($_GET['page'] ?? 1));
+$appr_per_page = 50;
+$appr_offset   = ($appr_page - 1) * $appr_per_page;
+$appr_total_pages = 1;
 
 try {
     $stats = $pdo->query("
@@ -358,6 +366,12 @@ try {
         FROM users
     ")->fetch();
 
+    $appr_total_pages = max(1, (int)ceil(((int)($stats['pending_count'] ?? 0)) / $appr_per_page));
+    if ($appr_page > $appr_total_pages) {
+        $appr_page   = $appr_total_pages;
+        $appr_offset = ($appr_page - 1) * $appr_per_page;
+    }
+
     $pending_students = $pdo->query("
         SELECT u.user_id, u.name, u.email, u.whatsapp_country_code, u.whatsapp_number,
                u.pepp_course, u.pepp_academic_year, u.paid_amount, u.paid_date,
@@ -368,31 +382,105 @@ try {
         LEFT JOIN pepp_courses pc ON pc.course_name = u.pepp_course
         WHERE u.status = 'pending'
         ORDER BY u.created_at DESC
+        LIMIT $appr_per_page OFFSET $appr_offset
     ")->fetchAll();
 
     $payment_accounts = $pdo->query("SELECT id, account_name, account_type FROM payment_accounts WHERE status = 'active' ORDER BY account_name")->fetchAll();
 
     $all_admins = $pdo->query("SELECT username, full_name FROM admins WHERE username IS NOT NULL AND TRIM(username) <> '' ORDER BY full_name ASC, username ASC")->fetchAll(PDO::FETCH_ASSOC);
 
-    $student_lead_map = [];
-    foreach ($pending_students as $ps) {
-        $phone = ($ps['whatsapp_country_code'] ?? '') . ($ps['whatsapp_number'] ?? '');
-        $course = $ps['pepp_course'] ?? '';
-        $dup = checkLeadDuplicate($pdo, $phone, $course, null, true);
-        if ($dup['count'] === 1) {
-            $m = $dup['matches'][0];
-            $leadId = (int)$m['id'];
-            $lastRemark = get_lead_last_explicit_remark($pdo, $leadId);
-            $student_lead_map[$ps['user_id']] = [
-                'id' => $leadId,
-                'name' => $m['name'] ?? '',
-                'status' => $m['status'] ?? 'new',
-                'assigned_to' => $m['assigned_to'] ?? '__ALL__',
-                'converted_by' => $m['converted_by'] ?? '',
-                'last_remark' => $lastRemark ? $lastRemark['remark'] : 'No remark',
-                'last_remark_author' => $lastRemark ? ($lastRemark['performed_by_name'] ?: $lastRemark['performed_by']) : '-',
-                'last_remark_time' => $lastRemark ? date('d M Y, h:i A', strtotime($lastRemark['performed_at'])) : '-',
-            ];
+    if (!empty($pending_students)) {
+        // 1. Batch alumni coupon_redemptions lookup (replaces 2*N per-row queries in is_alumni_referral_student)
+        $pending_uids = array_values(array_unique(array_filter(array_column($pending_students, 'user_id'))));
+        if (!empty($pending_uids) && (!function_exists('pepp_table_exists') || pepp_table_exists($pdo, 'coupon_redemptions'))) {
+            try {
+                $uid_ph = implode(',', array_fill(0, count($pending_uids), '?'));
+                $stmt_alum = $pdo->prepare("SELECT DISTINCT user_id FROM coupon_redemptions WHERE user_id IN ($uid_ph) AND UPPER(coupon_code) LIKE 'ALUM%'");
+                $stmt_alum->execute($pending_uids);
+                while ($auid = $stmt_alum->fetchColumn()) {
+                    $alumni_redemption_map[(string)$auid] = true;
+                }
+            } catch (Exception $e) {}
+        }
+
+        // 2. Batch lead duplicate + last explicit remark lookup (replaces N full-table LIKE FOR UPDATE scans + N lead_activity queries)
+        if (!function_exists('pepp_table_exists') || pepp_table_exists($pdo, 'leads')) {
+            $leads_index = [];
+            try {
+                ensure_lead_converted_by_column($pdo);
+                $stmt_leads = $pdo->query("SELECT id, whatsapp_number, interested_course, status, name, assigned_to, converted_by FROM leads WHERE status <> 'rejected'");
+                while ($lr = $stmt_leads->fetch(PDO::FETCH_ASSOC)) {
+                    $np = normalizeLeadPhone($lr['whatsapp_number'] ?? '');
+                    if ($np === '') continue;
+                    $nc = normalizeLeadCourse($lr['interested_course'] ?? '');
+                    $leads_index[$np . '|' . $nc][] = $lr;
+                }
+            } catch (Exception $e) {}
+
+            $matched_lead_by_uid = [];
+            $matched_lead_ids = [];
+            foreach ($pending_students as $ps) {
+                $phone = ($ps['whatsapp_country_code'] ?? '') . ($ps['whatsapp_number'] ?? '');
+                $np = normalizeLeadPhone($phone);
+                if ($np === '') continue;
+                $nc = normalizeLeadCourse($ps['pepp_course'] ?? '');
+                $candidates = $leads_index[$np . '|' . $nc] ?? [];
+                if (count($candidates) === 1) {
+                    $m = $candidates[0];
+                    $lid = (int)$m['id'];
+                    $matched_lead_by_uid[$ps['user_id']] = $m;
+                    $matched_lead_ids[$lid] = $lid;
+                }
+            }
+
+            $remarks_by_lead = [];
+            if (!empty($matched_lead_ids) && (!function_exists('pepp_table_exists') || pepp_table_exists($pdo, 'lead_activity'))) {
+                try {
+                    $lid_vals = array_values($matched_lead_ids);
+                    $lid_ph = implode(',', array_fill(0, count($lid_vals), '?'));
+                    $stmt_la = $pdo->prepare("
+                        SELECT la.lead_id, la.remark, la.performed_by, la.performed_at, a.full_name as performed_by_name
+                        FROM lead_activity la
+                        LEFT JOIN admins a ON a.username = la.performed_by
+                        WHERE la.lead_id IN ($lid_ph)
+                          AND la.remark IS NOT NULL
+                          AND TRIM(la.remark) <> ''
+                          AND la.activity_type NOT IN ('details_change', 'reassigned', 'converted_by_change')
+                          AND TRIM(la.remark) NOT IN ('Lead created', 'Imported from file', 'Follow-up done', 'Marked as converted')
+                          AND la.remark NOT LIKE 'Converted - linked to student%'
+                          AND la.remark NOT LIKE 'Lead marked converted via%'
+                          AND la.remark NOT LIKE 'Lead converted (%'
+                          AND la.remark NOT LIKE 'Reassigned to %'
+                          AND la.remark NOT LIKE 'WhatsApp number updated:%'
+                          AND la.remark NOT LIKE 'WhatsApp Marketing:%'
+                          AND la.remark NOT LIKE 'Bulk update:%'
+                          AND la.remark NOT LIKE 'Converted By changed from%'
+                        ORDER BY la.performed_at DESC, la.id DESC
+                    ");
+                    $stmt_la->execute($lid_vals);
+                    while ($lar = $stmt_la->fetch(PDO::FETCH_ASSOC)) {
+                        $lk = (int)$lar['lead_id'];
+                        if (!isset($remarks_by_lead[$lk])) {
+                            $remarks_by_lead[$lk] = $lar;
+                        }
+                    }
+                } catch (Exception $e) {}
+            }
+
+            foreach ($matched_lead_by_uid as $uid => $m) {
+                $leadId = (int)$m['id'];
+                $lastRemark = $remarks_by_lead[$leadId] ?? null;
+                $student_lead_map[$uid] = [
+                    'id' => $leadId,
+                    'name' => $m['name'] ?? '',
+                    'status' => $m['status'] ?? 'new',
+                    'assigned_to' => $m['assigned_to'] ?? '__ALL__',
+                    'converted_by' => $m['converted_by'] ?? '',
+                    'last_remark' => $lastRemark ? $lastRemark['remark'] : 'No remark',
+                    'last_remark_author' => $lastRemark ? ($lastRemark['performed_by_name'] ?: $lastRemark['performed_by']) : '-',
+                    'last_remark_time' => $lastRemark ? date('d M Y, h:i A', strtotime($lastRemark['performed_at'])) : '-',
+                ];
+            }
         }
     }
 } catch (Exception $e) {
@@ -441,7 +529,7 @@ include 'includes/admin_nav.php';
 <div class="panel">
     <div class="panel-head">
         <span class="head-icon"><i class="fas fa-user-clock"></i></span>
-        <h2>Pending Applications (<?php echo count($pending_students); ?>)</h2>
+        <h2>Pending Applications (<?php echo (int)($stats['pending_count'] ?? count($pending_students)); ?>)</h2>
     </div>
     <div class="panel-body flush table-wrap">
         <?php if (empty($pending_students)): ?>
@@ -456,9 +544,8 @@ include 'includes/admin_nav.php';
                 <tr id="row-<?php echo e($s['user_id']); ?>">
                     <td>
                         <div style="display:flex; align-items:center; gap:10px;">
-                            <?php if (!empty($s['user_photo'])): ?>
-                                <img src="<?php echo e($s['user_photo']); ?>" alt="" style="width:38px;height:38px;border-radius:10px;object-fit:cover;border:1px solid var(--border);">
-                            <?php endif; ?>
+                            <?php $appr_avatar = avatar_thumb_url($s['user_photo'] ?? null); ?>
+                            <img src="<?php echo e($appr_avatar); ?>" width="38" height="38" loading="lazy" decoding="async" onerror="this.onerror=null;this.setAttribute('src','assets/img/default-avatar.svg');" alt="Avatar" style="width:38px;height:38px;border-radius:10px;object-fit:cover;border:1px solid var(--border);background:var(--muted,#f1f5f9);flex-shrink:0;">
                             <div>
                                 <div class="cell-main"><?php echo e($s['name']); ?></div>
                                 <div class="cell-sub"><?php echo e($s['user_id']); ?></div>
@@ -498,7 +585,13 @@ include 'includes/admin_nav.php';
                     <td class="cell-sub"><?php echo date('d M, h:i A', strtotime($s['created_at'])); ?></td>
                     <td style="text-align:right; white-space:nowrap;">
                         <a class="btn btn-sm btn-outline" href="nonapproval-studentdetails.php?id=<?php echo urlencode($s['user_id']); ?>" title="View / edit details"><i class="fas fa-eye"></i></a>
-                        <?php if (!is_credential_restricted('financials')): ?>
+                        <?php if (!is_credential_restricted('financials')):
+                            $s_ref_upper  = strtoupper(trim((string)($s['referral_code'] ?? '')));
+                            $s_coup_upper = strtoupper(trim((string)($s['applied_coupon'] ?? '')));
+                            $s_is_alumni  = str_starts_with($s_ref_upper, 'ALUM')
+                                         || str_starts_with($s_coup_upper, 'ALUM')
+                                         || !empty($alumni_redemption_map[$s['user_id']]);
+                        ?>
                             <button class="btn btn-sm btn-soft-green" onclick='openApproveModal(<?php echo json_encode([
                                 "user_id" => $s["user_id"], "name" => $s["name"],
                                 "course" => $s["pepp_course"], "fee" => (float)($s["course_fee"] ?? 0),
@@ -506,7 +599,7 @@ include 'includes/admin_nav.php';
                                 "applied_coupon" => $s["applied_coupon"] ?? "",
                                 "referral_code" => $s["referral_code"] ?? "",
                                 "coupon_discount" => (float)($s["coupon_discount"] ?? 0),
-                                "is_alumni" => is_alumni_referral_student($pdo, $s["user_id"], $s),
+                                "is_alumni" => $s_is_alumni,
                                 "lead_details" => $student_lead_map[$s["user_id"]] ?? null
                             ], JSON_HEX_APOS | JSON_HEX_QUOT); ?>)'><i class="fas fa-check"></i> Approve</button>
                         <?php endif; ?>
@@ -517,6 +610,15 @@ include 'includes/admin_nav.php';
             <?php endforeach; ?>
             </tbody>
         </table>
+        <?php if ($appr_total_pages > 1): ?>
+        <div class="pagination">
+            <?php if ($appr_page > 1): ?><a class="page-link" href="?page=<?php echo $appr_page - 1; ?>"><i class="fas fa-chevron-left"></i></a><?php endif; ?>
+            <?php for ($ap = max(1, $appr_page - 3); $ap <= min($appr_total_pages, $appr_page + 3); $ap++): ?>
+                <a class="page-link <?php echo $ap === $appr_page ? 'active' : ''; ?>" href="?page=<?php echo $ap; ?>"><?php echo $ap; ?></a>
+            <?php endfor; ?>
+            <?php if ($appr_page < $appr_total_pages): ?><a class="page-link" href="?page=<?php echo $appr_page + 1; ?>"><i class="fas fa-chevron-right"></i></a><?php endif; ?>
+        </div>
+        <?php endif; ?>
         <?php endif; ?>
     </div>
 </div>

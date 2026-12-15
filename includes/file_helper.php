@@ -4,6 +4,7 @@
  * Handles file compression, upload, path management, and replacing old files.
  */
 require_once __DIR__ . '/card_helper.php';
+require_once __DIR__ . '/avatar_helper.php';
 
 if (!function_exists('compress_image')) {
     function compress_image($source_path, $destination_path, $quality = 80) {
@@ -18,7 +19,9 @@ if (!function_exists('compress_image')) {
             case 'image/jpeg':
                 $image = @imagecreatefromjpeg($source_path);
                 if ($image) {
-                    if (function_exists('exif_read_data')) {
+                    if (function_exists('pepp_read_jpeg_orientation') && function_exists('pepp_apply_gd_orientation')) {
+                        $image = pepp_apply_gd_orientation($image, pepp_read_jpeg_orientation($source_path));
+                    } elseif (function_exists('exif_read_data')) {
                         $exif = @exif_read_data($source_path);
                         if (!empty($exif['Orientation'])) {
                             switch ($exif['Orientation']) {
@@ -91,7 +94,11 @@ if (!function_exists('handle_file_upload_with_replace')) {
         
         $temp_path = $_FILES[$field]['tmp_name'];
         
-        $is_image = in_array($ext, ['jpg', 'jpeg', 'png', 'webp'], true);
+        $clean_sub = trim($sub_dir, '/');
+        $is_portrait_upload = in_array($clean_sub, ['photos', 'alumni', 'peppians'], true)
+            && !pepp_is_guest_faculty_path($clean_sub);
+
+        $is_image = in_array($ext, ['jpg', 'jpeg', 'png', 'gif', 'webp'], true);
         if ($is_image) {
             $uploaded = compress_image($temp_path, $target_path, 80);
         } else {
@@ -99,8 +106,18 @@ if (!function_exists('handle_file_upload_with_replace')) {
         }
         
         if ($uploaded) {
-            // Success! Delete the old file if it was specified and exists
+            if ($is_portrait_upload && $is_image) {
+                // Bound NEW portrait uploads proportionally to max 1600x1600 (never alters existing master files)
+                pepp_resize_new_portrait_upload($target_path, PEPP_PORTRAIT_MAX_DIM);
+                // Immediately generate 96x96 WebP/JPEG avatar thumbnail
+                pepp_generate_photo_thumbnail($target_path, $db_path);
+            }
+
+            // Success! Delete the old file and invalidate its stale thumbnail if replaced
             if ($old_db_path && strpos($old_db_path, 'uploads/') === 0) {
+                if ($is_portrait_upload) {
+                    pepp_delete_photo_thumbnail($old_db_path);
+                }
                 $old_file_path = dirname(__DIR__) . '/../' . $old_db_path;
                 if (file_exists($old_file_path)) {
                     @unlink($old_file_path);

@@ -5,7 +5,7 @@
  * referral events, and CCs the handling administrator. Also records an
  * "update" flag so the admin Marketing tab can show unread-count badges.
  *
- * Sender: noreply@pepplearning.in   Admin copy: adnanmongam@gmail.com
+ * Sender: admin@pepponline.in (PEPP Learning)   Admin copy: adnanmongam@gmail.com
  */
 
 define('PEPP_ADMIN_NOTIFY_EMAIL', 'adnanmongam@gmail.com');

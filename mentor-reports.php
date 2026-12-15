@@ -20,6 +20,7 @@ require_super_admin(); // Strict Superadmin Authorization Guard
 
 require_once __DIR__ . '/includes/StudentStudyPlanAnalytics.php';
 require_once __DIR__ . '/includes/mentor_report_pdf.php';
+require_once __DIR__ . '/includes/avatar_helper.php';
 
 $active_page = 'mentor-reports';
 $page_title  = 'Mentors Report';
@@ -100,17 +101,34 @@ if (!function_exists('resolve_staff_photo_url')) {
 
 // ── 1. Fetch Authoritative Active Mentors ──────────────────────────────
 // Only admins with actual mentoring assignments, activity, or mentoring permissions
-$has_employees = false;
-try { $has_employees = (bool)$pdo->query("SELECT 1 FROM employees LIMIT 1"); } catch (Throwable $e) {}
+$has_employees = function_exists('pepp_table_exists') ? pepp_table_exists($pdo, 'employees') : false;
+if (!$has_employees && !function_exists('pepp_table_exists')) {
+    try { $has_employees = (bool)$pdo->query("SELECT 1 FROM employees LIMIT 1"); } catch (Throwable $e) {}
+}
 
 $has_admin_type = false;
-try { $has_admin_type = (bool)$pdo->query("SELECT admin_type FROM admins LIMIT 1"); } catch (Throwable $e) {}
-
-$has_full_name = false;
-try { $has_full_name = (bool)$pdo->query("SELECT full_name FROM admins LIMIT 1"); } catch (Throwable $e) {}
-
-$has_email = false;
-try { $has_email = (bool)$pdo->query("SELECT email FROM admins LIMIT 1"); } catch (Throwable $e) {}
+$has_full_name  = false;
+$has_email      = false;
+try {
+    $drv = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+    if ($drv === 'sqlite') {
+        $acols = $pdo->query("PRAGMA table_info(admins)")->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($acols as $ac) {
+            $cn = strtolower((string)($ac['name'] ?? ''));
+            if ($cn === 'admin_type') $has_admin_type = true;
+            elseif ($cn === 'full_name') $has_full_name = true;
+            elseif ($cn === 'email') $has_email = true;
+        }
+    } else {
+        $acols = $pdo->query("SHOW COLUMNS FROM admins")->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($acols as $ac) {
+            $cn = strtolower((string)($ac['Field'] ?? ''));
+            if ($cn === 'admin_type') $has_admin_type = true;
+            elseif ($cn === 'full_name') $has_full_name = true;
+            elseif ($cn === 'email') $has_email = true;
+        }
+    }
+} catch (Throwable $e) {}
 
 $admin_type_col = $has_admin_type ? "a.admin_type" : "a.role AS admin_type";
 $full_name_col  = $has_full_name ? "a.full_name" : "a.username AS full_name";
@@ -119,26 +137,15 @@ $staff_joins    = $has_employees ? "LEFT JOIN employees e ON a.id = e.admin_id A
 $staff_cols     = $has_employees ? "e.photo AS staff_photo, e.employee_id AS staff_code" : "NULL AS staff_photo, NULL AS staff_code";
 
 $mentor_where_clauses = ["a.permissions LIKE '%student-mentoring%'"];
-try {
-    if ($pdo->query("SELECT 1 FROM mentor_student_assignments LIMIT 1")) {
-        $mentor_where_clauses[] = "a.id IN (SELECT DISTINCT admin_id FROM mentor_student_assignments)";
+foreach (['mentor_student_assignments', 'mentor_course_assignments', 'mentor_call_logs', 'mentor_remarks'] as $mtbl) {
+    $mtbl_ok = function_exists('pepp_table_exists') ? pepp_table_exists($pdo, $mtbl) : false;
+    if (!$mtbl_ok && !function_exists('pepp_table_exists')) {
+        try { $mtbl_ok = (bool)$pdo->query("SELECT 1 FROM {$mtbl} LIMIT 1"); } catch (Throwable $e) {}
     }
-} catch (Throwable $e) {}
-try {
-    if ($pdo->query("SELECT 1 FROM mentor_course_assignments LIMIT 1")) {
-        $mentor_where_clauses[] = "a.id IN (SELECT DISTINCT admin_id FROM mentor_course_assignments)";
+    if ($mtbl_ok) {
+        $mentor_where_clauses[] = "a.id IN (SELECT DISTINCT admin_id FROM {$mtbl})";
     }
-} catch (Throwable $e) {}
-try {
-    if ($pdo->query("SELECT 1 FROM mentor_call_logs LIMIT 1")) {
-        $mentor_where_clauses[] = "a.id IN (SELECT DISTINCT admin_id FROM mentor_call_logs)";
-    }
-} catch (Throwable $e) {}
-try {
-    if ($pdo->query("SELECT 1 FROM mentor_remarks LIMIT 1")) {
-        $mentor_where_clauses[] = "a.id IN (SELECT DISTINCT admin_id FROM mentor_remarks)";
-    }
-} catch (Throwable $e) {}
+}
 
 $mentor_where_sql = implode(" OR ", $mentor_where_clauses);
 
@@ -2149,7 +2156,8 @@ include __DIR__ . '/includes/admin_nav.php';
         <!-- ── 2. Mentor Profile Header Card ────────────────────────────── -->
         <div class="mentor-hero-card">
             <?php
-            $m_photo_url = resolve_staff_photo_url($selected_mentor['staff_photo'] ?? '');
+            $m_photo_raw = resolve_staff_photo_url($selected_mentor['staff_photo'] ?? '');
+            $m_photo_url = ($m_photo_raw !== '' && !preg_match('#^(?:https?://|data:)#i', $m_photo_raw) && function_exists('avatar_thumb_url')) ? avatar_thumb_url($m_photo_raw, '../', '') : $m_photo_raw;
             ?>
             <div class="mentor-avatar-badge">
                 <div class="mentor-avatar" style="<?= $m_photo_url ? 'background-image:url(' . htmlspecialchars($m_photo_url, ENT_QUOTES, 'UTF-8') . '); background-size:cover; background-position:center; color:transparent;' : '' ?>">
@@ -2376,7 +2384,8 @@ include __DIR__ . '/includes/admin_nav.php';
                                 </td>
                                 <td>
                                     <?php
-                                    $r_photo_url = resolve_staff_photo_url($rnk['staff_photo'] ?? '');
+                                    $r_photo_raw = resolve_staff_photo_url($rnk['staff_photo'] ?? '');
+                                    $r_photo_url = ($r_photo_raw !== '' && !preg_match('#^(?:https?://|data:)#i', $r_photo_raw) && function_exists('avatar_thumb_url')) ? avatar_thumb_url($r_photo_raw, '../', '') : $r_photo_raw;
                                     ?>
                                     <div style="display:flex; align-items:center; gap:10px;">
                                         <div style="width:34px; height:34px; border-radius:50%; background:<?= $r_photo_url ? 'url(' . htmlspecialchars($r_photo_url, ENT_QUOTES, 'UTF-8') . ') center/cover no-repeat' : 'linear-gradient(135deg, var(--pepp-orange), var(--pepp-orange-dark))' ?>; color:#fff; display:flex; align-items:center; justify-content:center; font-weight:700; font-size:0.85rem; flex-shrink:0; border:1.5px solid #fff; box-shadow:0 2px 5px rgba(0,0,0,0.1);">

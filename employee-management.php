@@ -1822,7 +1822,7 @@ include 'includes/admin_nav.php';
 ?>
 <?php if ($tab === 'policy_terms'): ?>
 <link href="https://cdn.jsdelivr.net/npm/quill@2.0.2/dist/quill.snow.css" rel="stylesheet" />
-<script src="https://cdn.jsdelivr.net/npm/quill@2.0.2/dist/quill.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/quill@2.0.2/dist/quill.js"></script>
 <?php endif; ?>
 
 <?php if ($success_message): ?>
@@ -1945,14 +1945,20 @@ include 'includes/admin_nav.php';
             <?php foreach ($employees as $emp):
                 $st_meta = $CANONICAL_STAFF_STATUSES[$emp['status']] ?? ['label' => ucfirst($emp['status']), 'color' => 'gray'];
                 $s_photo = $emp['photo'] ?? '';
-                $s_photo_valid = (!empty($s_photo) && strpos($s_photo, '..') === false && file_exists(__DIR__ . '/' . $s_photo));
+                [$emp_disk_path, , ] = pepp_resolve_master_photo_disk_and_url($s_photo);
+                $s_photo_valid = ($emp_disk_path !== null);
+                $emp_thumb_url = $s_photo_valid ? avatar_thumb_url($s_photo) : '';
             ?>
                 <tr>
                     <td>
                         <div style="display:flex; align-items:center; gap:10px;">
-                            <div style="width:38px; height:38px; border-radius:50%; background:<?= $s_photo_valid ? 'url(' . htmlspecialchars($s_photo, ENT_QUOTES, 'UTF-8') . ') center/cover no-repeat' : 'linear-gradient(135deg, var(--accent,#7c3aed), var(--accent-hover,#6d28d9))' ?>; color:#fff; display:flex; align-items:center; justify-content:center; font-weight:700; font-size:0.85rem; flex-shrink:0; border:1.5px solid var(--border); box-shadow:0 1px 4px rgba(0,0,0,0.1);">
-                                <?= $s_photo_valid ? '' : strtoupper(substr($emp['full_name'] ?: 'S', 0, 1)) ?>
-                            </div>
+                            <?php if ($s_photo_valid): ?>
+                                <img src="<?php echo e($emp_thumb_url); ?>" width="38" height="38" loading="lazy" decoding="async" onerror="this.onerror=null;this.setAttribute('src','assets/img/default-avatar.svg');" alt="<?php echo e($emp['full_name']); ?>" style="width:38px; height:38px; border-radius:50%; object-fit:cover; flex-shrink:0; border:1.5px solid var(--border); background:var(--muted,#f1f5f9); box-shadow:0 1px 4px rgba(0,0,0,0.1);">
+                            <?php else: ?>
+                                <div style="width:38px; height:38px; border-radius:50%; background:linear-gradient(135deg, var(--accent,#7c3aed), var(--accent-hover,#6d28d9)); color:#fff; display:flex; align-items:center; justify-content:center; font-weight:700; font-size:0.85rem; flex-shrink:0; border:1.5px solid var(--border); box-shadow:0 1px 4px rgba(0,0,0,0.1);">
+                                    <?= strtoupper(substr($emp['full_name'] ?: 'S', 0, 1)) ?>
+                                </div>
+                            <?php endif; ?>
                             <div>
                                 <div class="cell-main" style="font-weight:700; font-size:0.9rem;"><?php echo e($emp['full_name']); ?></div>
                                 <div class="cell-sub" style="font-size:0.76rem;"><?php echo e($emp['email']); ?> · <?php echo e($emp['mobile_country_code'] ?: '+91'); ?> <?php echo e($emp['mobile_number']); ?></div>
@@ -3332,7 +3338,11 @@ function openStaffEditModal(empId) {
             // Photo preview
             const photoWrap = document.getElementById('semPhotoPreviewWrap');
             if (emp.photo) {
-                photoWrap.innerHTML = '<img src="../' + emp.photo + '" style="width:100%; height:100%; object-fit:cover;" alt="Photo">';
+                const rawP = String(emp.photo).trim().replace(/\\/g, '/');
+                const empPhotoUrl = /^(https?:\/\/|data:|\.\.\/|\/|assets\/)/.test(rawP)
+                    ? rawP
+                    : (rawP.indexOf('uploads/') === 0 ? '../' + rawP : '../uploads/photos/' + rawP.replace(/^\.\//, ''));
+                photoWrap.innerHTML = '<img ' + 'src="' + empPhotoUrl + '" onerror="this.onerror=null;this.setAttribute(\'src\',\'assets/img/default-avatar.svg\');" style="width:100%; height:100%; object-fit:cover;" alt="Photo">';
             } else {
                 photoWrap.innerHTML = '<span style="font-size:1.6rem; color:#475569;">' + (emp.full_name ? emp.full_name.charAt(0).toUpperCase() : 'S') + '</span>';
             }
@@ -3896,9 +3906,13 @@ function viewApp(id) {
         if (d.error) { document.getElementById('viewContent').innerHTML = d.error; return; }
         let h = '';
         if (d.photo) {
+            const rawAppP = String(d.photo).trim().replace(/\\/g, '/');
+            const appPhotoUrl = /^(https?:\/\/|data:|\.\.\/|\/|assets\/)/.test(rawAppP)
+                ? rawAppP
+                : (rawAppP.indexOf('uploads/') === 0 ? '../' + rawAppP : '../uploads/photos/' + rawAppP.replace(/^\.\//, ''));
             h += '<div style="text-align:center; margin-bottom:1.5rem; display:flex; flex-direction:column; align-items:center; gap:8px;">';
-            h += '  <a href="../' + d.photo + '" target="_blank" rel="noopener">';
-            h += '    <img src="../' + d.photo + '" style="width:110px; height:110px; border-radius:50%; object-fit:cover; border:3px solid var(--accent,#7c3aed); box-shadow:0 4px 12px rgba(0,0,0,0.15);" alt="Staff Photo">';
+            h += '  <a href="' + appPhotoUrl + '" target="_blank" rel="noopener">';
+            h += '    <img ' + 'src="' + appPhotoUrl + '" onerror="this.onerror=null;this.setAttribute(\'src\',\'assets/img/default-avatar.svg\');" style="width:110px; height:110px; border-radius:50%; object-fit:cover; border:3px solid var(--accent,#7c3aed); box-shadow:0 4px 12px rgba(0,0,0,0.15);" alt="Staff Photo">';
             h += '  </a>';
             h += '  <span style="font-size:0.75rem; color:var(--text-muted);">Click photo to view full resolution</span>';
             h += '</div>';

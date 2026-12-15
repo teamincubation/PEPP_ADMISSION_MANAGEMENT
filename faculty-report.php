@@ -99,7 +99,7 @@ if (isset($_GET['email']) && $f['email'] && filter_var($f['email'], FILTER_VALID
           . '<p style="color:#9ca3af;font-size:12px;">PEPP Learning - Labinc Education Pvt. Ltd. This mailbox is not monitored.</p></div>';
 
     require_once __DIR__ . '/includes/mailer.php';
-    $ok = pepp_mail($f['email'], 'Your Payment Statement | PEPP Learning', $html, '', $attachments, 'noreply@pepplearning.in', 'PEPP Learning');
+    $ok = pepp_mail($f['email'], 'Your Payment Statement | PEPP Learning', $html, '', $attachments, pepp_mail_from_address(), pepp_mail_from_name());
     log_admin_activity($pdo, $admin_username, 'faculty_statement_emailed', "Statement emailed to {$f['name']} ({$f['email']})" . ($ok ? '' : ' [FAILED]'));
     header('Location: faculties.php?view=' . $id . '&msg=' . ($ok ? 'mailed' : 'mailfail'));
     exit();

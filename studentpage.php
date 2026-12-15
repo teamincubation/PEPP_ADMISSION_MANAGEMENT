@@ -3,7 +3,28 @@ require_once 'includes/auth.php';
 require_once 'config/database.php';
 require_permission('students');
 require_once 'includes/student_access_helper.php';
+require_once 'includes/avatar_helper.php';
 
+
+// AJAX API for lazy-loading Magic Reactivation modal candidates
+if (isset($_GET['ajax_magic_reactivation'])) {
+    header('Content-Type: application/json');
+    $list = get_eligible_magic_reactivation_students($pdo);
+    $rows = [];
+    foreach ($list as $ems) {
+        $rows[] = [
+            'user_id' => (string)($ems['user_id'] ?? ''),
+            'name' => (string)($ems['name'] ?? ''),
+            'pepp_course' => (string)($ems['pepp_course'] ?? ''),
+            'access_until' => !empty($ems['course_duration_date']) ? date('d M Y', strtotime($ems['course_duration_date'])) : '-',
+        ];
+    }
+    echo json_encode([
+        'count' => count($rows),
+        'students' => $rows,
+    ]);
+    exit();
+}
 
 // AJAX API for remarks management
 if (isset($_GET['ajax_remarks'])) {
@@ -277,9 +298,11 @@ if ($filter_status !== '') {
 
 $where_clause = implode(' AND ', $where);
 
+$remarks_join_sql = '';
 $order_by = "ORDER BY u.created_at DESC";
 if ($sort_by === 'remarks_desc') {
-    $order_by = "ORDER BY remarks_count DESC, u.created_at DESC";
+    $remarks_join_sql = "LEFT JOIN (SELECT user_id, COUNT(*) AS rem_cnt FROM student_remarks GROUP BY user_id) sr_agg ON sr_agg.user_id = u.user_id";
+    $order_by = "ORDER BY COALESCE(sr_agg.rem_cnt, 0) DESC, u.created_at DESC";
 }
 
 /* ── EXPORT TO EXCEL ── */
@@ -293,6 +316,7 @@ if (isset($_GET['export']) && $_GET['export'] === 'excel') {
                    u.pepp_course, u.pepp_academic_year, u.student_status, u.onboarding_status,
                    u.payment_plan, u.course_duration_date, u.joined_date, u.created_at
             FROM users u
+            $remarks_join_sql
             WHERE $where_clause
             $order_by
         ");
@@ -331,12 +355,15 @@ if (isset($_GET['export']) && $_GET['export'] === 'excel') {
 }
 
 $page     = max(1, (int)($_GET['page'] ?? 1));
-$per_page = 20;
+$allowed_per_page = [20, 50, 100];
+$req_per_page = (int)($_GET['per_page'] ?? 20);
+$per_page = in_array($req_per_page, $allowed_per_page, true) ? $req_per_page : 20;
 $offset   = ($page - 1) * $per_page;
 
 $students = [];
 $total_students = 0;
 $courses = $years = [];
+$magic_eligible_count = 0;
 
 try {
     $stmt = $pdo->prepare("SELECT COUNT(*) FROM users u WHERE $where_clause");
@@ -347,10 +374,9 @@ try {
         SELECT u.user_id, u.name, u.email, u.whatsapp_country_code, u.whatsapp_number,
                u.pepp_course, u.pepp_academic_year, u.student_status, u.onboarding_status,
                u.paid_amount, u.payment_plan, u.course_duration_date, u.joined_date, u.created_at, u.user_photo,
-               DATEDIFF(u.course_duration_date, CURDATE()) AS days_remaining,
-               (SELECT COUNT(*) FROM instalment_details i WHERE i.user_id = u.user_id AND i.status = 'pending') AS open_installments,
-               (SELECT COUNT(*) FROM student_remarks sr WHERE sr.user_id = u.user_id) AS remarks_count
+               DATEDIFF(u.course_duration_date, CURDATE()) AS days_remaining
         FROM users u
+        $remarks_join_sql
         WHERE $where_clause
         $order_by
         LIMIT $per_page OFFSET $offset
@@ -358,11 +384,37 @@ try {
     $stmt->execute($params);
     $students = $stmt->fetchAll();
 
+    // Batch-fetch open_installments & remarks_count only for the paginated slice (avoids 2*N correlated subqueries across full table scan)
+    if (!empty($students)) {
+        $page_uids = array_values(array_unique(array_filter(array_column($students, 'user_id'))));
+        $inst_map = [];
+        $rem_map  = [];
+        if (!empty($page_uids)) {
+            $in_ph = implode(',', array_fill(0, count($page_uids), '?'));
+            $stmt_inst = $pdo->prepare("SELECT user_id, COUNT(*) AS cnt FROM instalment_details WHERE status = 'pending' AND user_id IN ($in_ph) GROUP BY user_id");
+            $stmt_inst->execute($page_uids);
+            while ($ir = $stmt_inst->fetch(PDO::FETCH_ASSOC)) {
+                $inst_map[$ir['user_id']] = (int)$ir['cnt'];
+            }
+
+            $stmt_rem = $pdo->prepare("SELECT user_id, COUNT(*) AS cnt FROM student_remarks WHERE user_id IN ($in_ph) GROUP BY user_id");
+            $stmt_rem->execute($page_uids);
+            while ($rr = $stmt_rem->fetch(PDO::FETCH_ASSOC)) {
+                $rem_map[$rr['user_id']] = (int)$rr['cnt'];
+            }
+        }
+        foreach ($students as &$sr_item) {
+            $uid_k = $sr_item['user_id'];
+            $sr_item['open_installments'] = $inst_map[$uid_k] ?? 0;
+            $sr_item['remarks_count']     = $rem_map[$uid_k] ?? 0;
+        }
+        unset($sr_item);
+    }
+
     $courses = $pdo->query("SELECT DISTINCT course_name FROM pepp_courses ORDER BY course_name")->fetchAll(PDO::FETCH_COLUMN);
     $years   = $pdo->query("SELECT year FROM academic_years ORDER BY start_date DESC")->fetchAll(PDO::FETCH_COLUMN);
 
-    $eligible_magic_students = get_eligible_magic_reactivation_students($pdo);
-    $magic_eligible_count    = count($eligible_magic_students);
+    $magic_eligible_count = count_eligible_magic_reactivation_students($pdo);
 } catch (Exception $e) {
     error_log('Student list: ' . $e->getMessage());
     $error_message = $error_message ?: 'Could not load students.';
@@ -428,6 +480,14 @@ include 'includes/admin_nav.php';
                     <option value="remarks_desc" <?php echo $sort_by === 'remarks_desc' ? 'selected' : ''; ?>>Remarks Added First</option>
                 </select>
             </div>
+            <div class="field" style="max-width:105px;">
+                <label>Per Page</label>
+                <select name="per_page">
+                    <?php foreach ([20, 50, 100] as $ppOpt): ?>
+                        <option value="<?php echo $ppOpt; ?>" <?php echo $per_page === $ppOpt ? 'selected' : ''; ?>><?php echo $ppOpt; ?> rows</option>
+                    <?php endforeach; ?>
+                </select>
+            </div>
             <button type="submit" class="btn btn-primary"><i class="fas fa-filter"></i> Filter</button>
             <a href="studentpage.php" class="btn btn-outline">Reset</a>
         </form>
@@ -470,9 +530,9 @@ include 'includes/admin_nav.php';
                     <td>
                         <div style="display:flex; align-items:center; gap:10px;">
                             <?php
-                            $photo = $s['user_photo'] ?: 'assets/img/default-avatar.svg';
+                            $photo = avatar_thumb_url($s['user_photo'] ?? null);
                             ?>
-                            <img src="<?php echo e($photo); ?>" onerror="this.src='assets/img/default-avatar.svg'; this.onerror=null;" style="width:38px;height:38px;border-radius:50%;object-fit:cover;border:1px solid var(--border);" alt="Avatar">
+                            <img src="<?php echo e($photo); ?>" width="38" height="38" loading="lazy" decoding="async" onerror="this.onerror=null;this.setAttribute('src','assets/img/default-avatar.svg');" style="width:38px;height:38px;border-radius:50%;object-fit:cover;border:1px solid var(--border);background:var(--muted,#f1f5f9);flex-shrink:0;" alt="Avatar">
                             <div>
                                 <div class="cell-main" style="display:inline-flex; align-items:center; gap:6px;">
                                     <?php echo e($s['name']); ?>
@@ -592,16 +652,12 @@ include 'includes/admin_nav.php';
                             <th>Status</th>
                         </tr>
                     </thead>
-                    <tbody>
-                        <?php foreach ($eligible_magic_students as $ems): ?>
-                            <tr>
-                                <td><strong><?php echo e($ems['name']); ?></strong></td>
-                                <td><code><?php echo e($ems['user_id']); ?></code></td>
-                                <td><?php echo e($ems['pepp_course']); ?></td>
-                                <td><span class="badge badge-green"><?php echo date('d M Y', strtotime($ems['course_duration_date'])); ?></span></td>
-                                <td><span class="badge badge-red">Suspended</span></td>
-                            </tr>
-                        <?php endforeach; ?>
+                    <tbody id="magic-modal-tbody" data-loaded="0">
+                        <tr>
+                            <td colspan="5" style="text-align:center; padding:18px; color:var(--text-muted);">
+                                <i class="fas fa-spinner fa-spin"></i> Loading eligible students...
+                            </td>
+                        </tr>
                     </tbody>
                 </table>
             </div>
@@ -891,8 +947,39 @@ function deleteRemarkFromModal(remarkId) {
     });
 }
 
+function escMagicHtml(s) {
+    var d = document.createElement('div');
+    d.textContent = s == null ? '' : String(s);
+    return d.innerHTML;
+}
 function openMagicModal() {
     openModal('magic-modal');
+    var tb = document.getElementById('magic-modal-tbody');
+    if (!tb || tb.getAttribute('data-loaded') === '1') return;
+    fetch('studentpage.php?ajax_magic_reactivation=1', { credentials: 'same-origin' })
+        .then(function(r) { return r.json(); })
+        .then(function(d) {
+            if (!d || !Array.isArray(d.students) || d.students.length === 0) {
+                tb.innerHTML = '<tr><td colspan=\"5\" style=\"text-align:center;padding:16px;color:var(--text-muted);\">No eligible students found.</td></tr>';
+                tb.setAttribute('data-loaded', '1');
+                return;
+            }
+            var html = '';
+            d.students.forEach(function(ems) {
+                html += '<tr>' +
+                    '<td><strong>' + escMagicHtml(ems.name) + '</strong></td>' +
+                    '<td><code>' + escMagicHtml(ems.user_id) + '</code></td>' +
+                    '<td>' + escMagicHtml(ems.pepp_course) + '</td>' +
+                    '<td><span class=\"badge badge-green\">' + escMagicHtml(ems.access_until) + '</span></td>' +
+                    '<td><span class=\"badge badge-red\">Suspended</span></td>' +
+                    '</tr>';
+            });
+            tb.innerHTML = html;
+            tb.setAttribute('data-loaded', '1');
+        })
+        .catch(function() {
+            tb.innerHTML = '<tr><td colspan=\"5\" style=\"text-align:center;padding:16px;color:#dc2626;\">Could not load candidate list. You can still submit reactivation safely.</td></tr>';
+        });
 }
 function confirmMagicReactivation(count) {
     return confirm('Are you sure you want to restore ' + count + ' suspended student(s) with valid access back to Active status?');

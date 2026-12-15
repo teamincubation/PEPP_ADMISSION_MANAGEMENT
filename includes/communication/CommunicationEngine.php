@@ -12,6 +12,7 @@ require_once __DIR__ . '/CommunicationHelper.php';
 require_once __DIR__ . '/WhatsAppAccountResolver.php';
 require_once __DIR__ . '/CampaignConfig.php';
 require_once dirname(__DIR__) . '/student_status_helpers.php';
+require_once dirname(__DIR__, 2) . '/config/mail.php';
 
 if (file_exists(dirname(dirname(__DIR__)) . '/includes/template_helper.php')) {
     require_once dirname(dirname(__DIR__)) . '/includes/template_helper.php';
@@ -431,19 +432,27 @@ class CommunicationEngine {
             }
         }
 
-        // Map attachments: Add public PDF access URL if applicable
+        // Map attachments: Preserve metadata, public PDF access URL, and Base64-encode binary bytes
+        // with an explicit 'content_encoding' => 'base64' marker so json_encode never drops binary PDFs.
         $processedAttachments = [];
         foreach ($attachments as $att) {
-            $processedAttachments[] = [
-                'name'  => $att['name'] ?? 'invoice.pdf',
-                'bytes' => $att['bytes'] ?? null,
-                'type'  => $att['type'] ?? 'application/pdf',
-                'url'   => $att['url'] ?? ''
-            ];
+            if (!is_array($att)) {
+                continue;
+            }
+            $attCopy = $att;
+            $attCopy['name'] = $att['name'] ?? 'invoice.pdf';
+            $attCopy['type'] = $att['type'] ?? 'application/pdf';
+            $attCopy['url']  = $att['url'] ?? '';
+            if (!array_key_exists('bytes', $attCopy)) {
+                $attCopy['bytes'] = null;
+            }
+            $processedAttachments[] = $attCopy;
         }
 
         $templateJson = !empty($templateData) ? json_encode($templateData) : null;
-        $attachmentsJson = !empty($processedAttachments) ? json_encode($processedAttachments) : null;
+        $attachmentsJson = !empty($processedAttachments)
+            ? pepp_serialize_mail_attachments($processedAttachments, 'invoice.pdf', 'application/pdf')
+            : null;
         $hasIdemCol = $this->hasIdempotencyKeyColumn();
         $hasSenderAccCol = $this->hasSenderAccountColumn();
 
@@ -1152,7 +1161,13 @@ class CommunicationEngine {
             $bodyHtml = $item['body_html'];
             $bodyText = $item['body_text'];
 
-            $attachments = $item['attachments'] ? json_decode($item['attachments'], true) : [];
+            $attDecodeError = false;
+            $attachments = !empty($item['attachments'])
+                ? pepp_deserialize_mail_attachments($item['attachments'], $attDecodeError)
+                : [];
+            if ($channel === 'email' && $attDecodeError) {
+                throw new Exception('Malformed base64 attachment payload in queued email');
+            }
             $templateData = $item['template_data'] ? json_decode($item['template_data'], true) : [];
 
             // Template status and parameters validation before sending

@@ -30,7 +30,10 @@ function gen_user_id($pdo) {
 
 function handle_upload($field, $dir) {
     $sub_dir = str_replace('uploads/', '', $dir);
-    return handle_file_upload_with_replace($field, $sub_dir, null, ['jpg', 'jpeg', 'png', 'gif', 'webp', 'pdf']);
+    $allowed = ($sub_dir === 'photos')
+        ? ['jpg', 'jpeg', 'png', 'gif', 'webp']
+        : ['jpg', 'jpeg', 'png', 'gif', 'webp', 'pdf'];
+    return handle_file_upload_with_replace($field, $sub_dir, null, $allowed);
 }
 
 /** Insert one approved student. Returns the new user_id. Throws on failure. */

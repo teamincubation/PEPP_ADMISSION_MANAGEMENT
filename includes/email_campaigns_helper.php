@@ -96,7 +96,7 @@ function send_custom_email($to, $subject, $body_html, $body_text = '') {
     }
     
     require_once __DIR__ . '/mailer.php';
-    return pepp_mail($to, $subject, $body_html, $body_text, [], 'noreply@pepplearning.in', 'PEPP Learning');
+    return pepp_mail($to, $subject, $body_html, $body_text, [], pepp_mail_from_address(), pepp_mail_from_name());
 }
 
 function build_campaign_email_html($custom_body) {

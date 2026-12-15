@@ -14,6 +14,7 @@
  */
 
 require_once dirname(__DIR__) . '/config/database.php';
+require_once dirname(__DIR__) . '/config/mail.php';
 
 /**
  * Enqueue an email for asynchronous dispatch via the communication queue.
@@ -23,8 +24,8 @@ require_once dirname(__DIR__) . '/config/database.php';
  * @param string $html         HTML body
  * @param string $text         Plain-text body (auto-generated from $html if empty)
  * @param array  $attachments  Array of ['name'=>..., 'bytes'=>..., 'type'=>...] (stored as JSON)
- * @param string $fromEmail    Sender email override
- * @param string $fromName     Sender name override
+ * @param string $fromEmail    Sender email (centralized config enforced)
+ * @param string $fromName     Sender display name (centralized config enforced)
  * @param int    $priority     Queue priority (1=lowest, 10=highest, 5=default)
  * @param string|null $eventName  Business event name for dedup (e.g. 'invoice_email', 'session_reminder')
  * @param string|null $sentBy     Who triggered the email
@@ -38,8 +39,8 @@ function pepp_enqueue_mail(
     $html,
     $text = '',
     array $attachments = [],
-    $fromEmail = 'noreply@pepplearning.in',
-    $fromName = 'PEPP Learning',
+    $fromEmail = '',
+    $fromName = '',
     $priority = 5,
     $eventName = null,
     $sentBy = 'system',
@@ -47,6 +48,11 @@ function pepp_enqueue_mail(
     $invoiceId = null
 ) {
     global $pdo;
+
+    // Enforce centralized sender identity across all queued transactional emails
+    $mailCfg   = pepp_mail_config();
+    $fromEmail = $mailCfg['from_address'];
+    $fromName  = $mailCfg['from_name'];
 
     // Validate recipient
     if (!$to || !filter_var($to, FILTER_VALIDATE_EMAIL)) {
@@ -59,8 +65,8 @@ function pepp_enqueue_mail(
         $text = strip_tags(str_replace(['<br>', '<br/>', '<br />', '</p>', '</div>'], "\n", $html));
     }
 
-    // Serialize attachments to JSON (if any)
-    $attachmentsJson = !empty($attachments) ? json_encode($attachments, JSON_UNESCAPED_UNICODE) : null;
+    // Serialize attachments safely to Base64-wrapped JSON (prevents JSON_ERROR_UTF8 on binary PDFs)
+    $attachmentsJson = !empty($attachments) ? pepp_serialize_mail_attachments($attachments, 'invoice.pdf', 'application/pdf') : null;
 
     try {
         // Use the CommunicationEngine if available (preferred path)
@@ -96,22 +102,22 @@ function pepp_enqueue_mail(
         $stmt = $pdo->prepare("
             INSERT INTO communication_queue
             (channel, recipient, subject, body_html, body_text,
-             from_email, from_name, attachments, priority,
+             attachments, priority,
              event_name, sent_by, student_uid, invoice_id,
              status, retry_count, next_attempt_at, created_at, updated_at)
             VALUES
             ('email', ?, ?, ?, ?,
+             ?, ?,
              ?, ?, ?, ?,
-             ?, ?, ?, ?,
-             'pending', 0, NOW(), CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+             'pending', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
         ");
         $stmt->execute([
             $to, $subject, $html, $text,
-            $fromEmail, $fromName, $attachmentsJson, $priority,
+            $attachmentsJson, $priority,
             $eventName, $sentBy, $studentUid, $invoiceId
         ]);
         $id = (int) $pdo->lastInsertId();
-        error_log("pepp_enqueue_mail: Queued email #{$id} to {$to} [{$subject}]");
+        error_log("pepp_enqueue_mail: Queued email #{$id} to {$to}");
         return $id;
 
     } catch (Exception $e) {

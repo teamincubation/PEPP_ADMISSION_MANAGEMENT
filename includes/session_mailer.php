@@ -265,7 +265,7 @@ function insert_session_queue_chunk($pdo, array $entries, $eventName, $sessionId
         $rowPlaceholders = [];
         $values = [];
         foreach ($entries as $e) {
-            $rowPlaceholders[] = "('email', ?, ?, ?, ?, ?, 'noreply@pepplearning.in', 'PEPP Learning', 4, 'pending', 0, CURRENT_TIMESTAMP, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)";
+            $rowPlaceholders[] = "('email', ?, ?, ?, ?, ?, 4, 'pending', 0, CURRENT_TIMESTAMP, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)";
             $values[] = $e['recipient'];
             $values[] = $e['recipient_name'];
             $values[] = $e['subject'];
@@ -279,7 +279,7 @@ function insert_session_queue_chunk($pdo, array $entries, $eventName, $sessionId
 
         $sql = "INSERT INTO communication_queue (
                     channel, recipient, recipient_name, subject, body_html, body_text,
-                    from_email, from_name, priority, status, retry_count, next_attempt_at,
+                    priority, status, retry_count, next_attempt_at,
                     event_name, sent_by, student_uid, invoice_id, created_at, updated_at
                 ) VALUES " . implode(', ', $rowPlaceholders);
 

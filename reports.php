@@ -32,7 +32,7 @@ $tab = $_GET['tab'] ?? 'students';
 if (!in_array($tab, ['students', 'courses', 'revenue', 'payments', 'accounts', 'activity'], true)) $tab = 'students';
 
 /* ── Shared report queries ──────────────────────────────────────── */
-function q_students($pdo, $course = '', $year = '', $status = '') {
+function q_students($pdo, $course = '', $year = '', $status = '', $limit = null) {
     $where = ["u.status = 'approved'"]; $p = [];
     if ($course !== '') { $where[] = "u.pepp_course = ?"; $p[] = $course; }
     if ($year   !== '') { $where[] = "u.pepp_academic_year = ?"; $p[] = $year; }
@@ -42,6 +42,7 @@ function q_students($pdo, $course = '', $year = '', $status = '') {
     } else {
         $where[] = "(u.student_status <> 'dropout' OR u.student_status IS NULL)";
     }
+    $limit_sql = ($limit !== null && (int)$limit > 0) ? " LIMIT " . (int)$limit : "";
     $sql = "
         SELECT u.user_id, u.name, u.email, CONCAT(u.whatsapp_country_code, ' ', u.whatsapp_number) AS whatsapp,
                u.pepp_course, u.pepp_academic_year, u.payment_plan, u.student_status,
@@ -56,9 +57,31 @@ function q_students($pdo, $course = '', $year = '', $status = '') {
                    FROM instalment_details WHERE status IN ('approved','paid') GROUP BY user_id) x
                ON x.user_id = u.user_id
         WHERE " . implode(' AND ', $where) . "
-        ORDER BY u.created_at DESC";
+        ORDER BY u.created_at DESC" . $limit_sql;
     $stmt = $pdo->prepare($sql); $stmt->execute($p);
     return $stmt->fetchAll();
+}
+function q_students_summary($pdo, $course = '', $year = '', $status = '') {
+    $where = ["u.status = 'approved'"]; $p = [];
+    if ($course !== '') { $where[] = "u.pepp_course = ?"; $p[] = $course; }
+    if ($year   !== '') { $where[] = "u.pepp_academic_year = ?"; $p[] = $year; }
+    if ($status !== '') {
+        $where[] = "u.student_status = ?";
+        $p[] = $status;
+    } else {
+        $where[] = "(u.student_status <> 'dropout' OR u.student_status IS NULL)";
+    }
+    $sql = "
+        SELECT COUNT(*) AS row_count,
+               COALESCE(SUM(u.paid_amount + COALESCE(x.inst_paid, 0)), 0) AS total_collected,
+               COALESCE(SUM(GREATEST(0, u.total_fee - (u.paid_amount + COALESCE(x.inst_paid, 0)))), 0) AS total_balance
+        FROM users u
+        LEFT JOIN (SELECT user_id, SUM(COALESCE(paid_amount, amount)) AS inst_paid
+                   FROM instalment_details WHERE status IN ('approved','paid') GROUP BY user_id) x
+               ON x.user_id = u.user_id
+        WHERE " . implode(' AND ', $where);
+    $stmt = $pdo->prepare($sql); $stmt->execute($p);
+    return $stmt->fetch(PDO::FETCH_ASSOC) ?: ['row_count' => 0, 'total_collected' => 0, 'total_balance' => 0];
 }
 function q_courses($pdo) {
     return $pdo->query("
@@ -99,13 +122,14 @@ function q_revenue($pdo, $from = '', $to = '') {
     $stmt = $pdo->prepare($sql); $stmt->execute(array_merge($params_u, $params_i));
     return $stmt->fetchAll();
 }
-function q_payments($pdo, $status = '', $from = '', $to = '') {
+function q_payments($pdo, $status = '', $from = '', $to = '', $limit = null) {
     $where = ["1=1"]; $p = [];
     if ($status === 'approved') $where[] = "i.status IN ('approved','paid')";
     elseif ($status === 'pending') $where[] = "i.status = 'pending' AND i.paid_date IS NOT NULL";
     elseif ($status === 'upcoming') $where[] = "i.status = 'pending' AND i.paid_date IS NULL";
     if ($from !== '') { $where[] = "COALESCE(i.paid_date, i.due_date) >= ?"; $p[] = $from; }
     if ($to   !== '') { $where[] = "COALESCE(i.paid_date, i.due_date) <= ?"; $p[] = $to; }
+    $limit_sql = ($limit !== null && (int)$limit > 0) ? " LIMIT " . (int)$limit : "";
     $sql = "
         SELECT i.user_id, u.name AS student, u.pepp_course,
                i.instalment_number, i.amount AS scheduled, i.paid_amount AS received,
@@ -115,9 +139,27 @@ function q_payments($pdo, $status = '', $from = '', $to = '') {
         JOIN users u ON u.user_id = i.user_id
         LEFT JOIN payment_accounts pa ON pa.id = i.payment_account_id
         WHERE " . implode(' AND ', $where) . "
-        ORDER BY COALESCE(i.paid_date, i.due_date) DESC";
+        ORDER BY COALESCE(i.paid_date, i.due_date) DESC" . $limit_sql;
     $stmt = $pdo->prepare($sql); $stmt->execute($p);
     return $stmt->fetchAll();
+}
+function q_payments_summary($pdo, $status = '', $from = '', $to = '') {
+    $where = ["1=1"]; $p = [];
+    if ($status === 'approved') $where[] = "i.status IN ('approved','paid')";
+    elseif ($status === 'pending') $where[] = "i.status = 'pending' AND i.paid_date IS NOT NULL";
+    elseif ($status === 'upcoming') $where[] = "i.status = 'pending' AND i.paid_date IS NULL";
+    if ($from !== '') { $where[] = "COALESCE(i.paid_date, i.due_date) >= ?"; $p[] = $from; }
+    if ($to   !== '') { $where[] = "COALESCE(i.paid_date, i.due_date) <= ?"; $p[] = $to; }
+    $sql = "
+        SELECT COUNT(*) AS row_count,
+               COALESCE(SUM(CASE WHEN i.status IN ('approved','paid') THEN 1 ELSE 0 END), 0) AS approved_cnt,
+               COALESCE(SUM(CASE WHEN i.status = 'rejected' THEN 1 ELSE 0 END), 0) AS rejected_cnt,
+               COALESCE(SUM(CASE WHEN i.status NOT IN ('approved','paid','rejected') OR i.status IS NULL THEN 1 ELSE 0 END), 0) AS pending_cnt
+        FROM instalment_details i
+        JOIN users u ON u.user_id = i.user_id
+        WHERE " . implode(' AND ', $where);
+    $stmt = $pdo->prepare($sql); $stmt->execute($p);
+    return $stmt->fetch(PDO::FETCH_ASSOC) ?: ['row_count' => 0, 'approved_cnt' => 0, 'rejected_cnt' => 0, 'pending_cnt' => 0];
 }
 /* Payment Account report: every approved payment grouped by receiving
    account. The GST account's receipts are 18% GST-INCLUSIVE → split into
@@ -164,12 +206,14 @@ function q_accounts($pdo, $from = '', $to = '') {
     return $rows;
 }
 
-function q_activity($pdo, $from = '', $to = '') {
+function q_activity($pdo, $from = '', $to = '', $limit = 20000) {
     /* Query each source separately and merge in PHP. This avoids the
        'Illegal mix of collations' error that a direct UNION throws when the
        two tables were created with different collations. */
     $all = [];
+    $lim = max(1, (int)$limit);
     $hasTable = function ($t) use ($pdo) {
+        if (function_exists('pepp_table_exists')) return pepp_table_exists($pdo, $t);
         try { return (bool)$pdo->query("SHOW TABLES LIKE " . $pdo->quote($t))->fetchColumn(); }
         catch (Exception $e) { return false; }
     };
@@ -181,7 +225,7 @@ function q_activity($pdo, $from = '', $to = '') {
             if ($to   !== '') { $w[] = "created_at <= ?"; $p[] = $to . ' 23:59:59'; }
             $stmt = $pdo->prepare("SELECT created_at AS at_time, admin_username AS admin_name, action_type AS act,
                                           details, ip_address AS ip, location AS loc, NULL AS student
-                                   FROM admin_activity_log WHERE " . implode(' AND ', $w) . " ORDER BY created_at DESC LIMIT 20000");
+                                   FROM admin_activity_log WHERE " . implode(' AND ', $w) . " ORDER BY created_at DESC LIMIT $lim");
             $stmt->execute($p);
             $all = array_merge($all, $stmt->fetchAll(PDO::FETCH_ASSOC));
         } catch (Exception $e) { error_log('q_activity admin_log: ' . $e->getMessage()); }
@@ -194,14 +238,14 @@ function q_activity($pdo, $from = '', $to = '') {
             if ($to   !== '') { $w[] = "performed_at <= ?"; $p[] = $to . ' 23:59:59'; }
             $stmt = $pdo->prepare("SELECT performed_at AS at_time, performed_by AS admin_name, action_type AS act,
                                           action_details AS details, NULL AS ip, NULL AS loc, user_id AS student
-                                   FROM track_records WHERE " . implode(' AND ', $w) . " ORDER BY performed_at DESC LIMIT 20000");
+                                   FROM track_records WHERE " . implode(' AND ', $w) . " ORDER BY performed_at DESC LIMIT $lim");
             $stmt->execute($p);
             $all = array_merge($all, $stmt->fetchAll(PDO::FETCH_ASSOC));
         } catch (Exception $e) { error_log('q_activity track: ' . $e->getMessage()); }
     }
 
-    usort($all, function ($a, $b) { return strtotime($b['at_time']) <=> strtotime($a['at_time']); });
-    return array_slice($all, 0, 20000);
+    usort($all, function ($a, $b) { return strcmp((string)($b['at_time'] ?? ''), (string)($a['at_time'] ?? '')); });
+    return array_slice($all, 0, $lim);
 }
 
 /* ── EXPORT (before any output) ─────────────────────────────────── */
@@ -270,15 +314,38 @@ $f_from   = trim($_GET['from'] ?? '');
 $f_to     = trim($_GET['to'] ?? '');
 
 $data = [];
+$total_report_rows = 0;
+$students_summary = null;
+$payments_summary = null;
 $load_error = '';
 try {
     switch ($tab) {
-        case 'students': $data = q_students($pdo, $f_course, $f_year, $f_status); break;
-        case 'courses':  $data = q_courses($pdo); break;
-        case 'revenue':  $data = q_revenue($pdo, $f_from, $f_to); break;
-        case 'payments': $data = q_payments($pdo, $f_status, $f_from, $f_to); break;
-        case 'accounts': $data = q_accounts($pdo, $f_from, $f_to); break;
-        case 'activity': $data = admins_table_exists($pdo) ? array_slice(q_activity($pdo, $f_from, $f_to), 0, 200) : []; break;
+        case 'students':
+            $students_summary = q_students_summary($pdo, $f_course, $f_year, $f_status);
+            $total_report_rows = (int)($students_summary['row_count'] ?? 0);
+            $data = q_students($pdo, $f_course, $f_year, $f_status, 200);
+            break;
+        case 'courses':
+            $data = q_courses($pdo);
+            $total_report_rows = count($data);
+            break;
+        case 'revenue':
+            $data = q_revenue($pdo, $f_from, $f_to);
+            $total_report_rows = count($data);
+            break;
+        case 'payments':
+            $payments_summary = q_payments_summary($pdo, $f_status, $f_from, $f_to);
+            $total_report_rows = (int)($payments_summary['row_count'] ?? 0);
+            $data = q_payments($pdo, $f_status, $f_from, $f_to, 200);
+            break;
+        case 'accounts':
+            $data = q_accounts($pdo, $f_from, $f_to);
+            $total_report_rows = count($data);
+            break;
+        case 'activity':
+            $data = admins_table_exists($pdo) ? q_activity($pdo, $f_from, $f_to, 200) : [];
+            $total_report_rows = count($data);
+            break;
     }
 } catch (Exception $e) {
     error_log('Reports (' . $tab . '): ' . $e->getMessage());
@@ -295,7 +362,7 @@ function rqs($overrides = []) {
 $active_page = 'reports';
 $page_title  = 'Reports & Export';
 $page_sub    = 'Detailed reports with Excel export - Super Admin only';
-$extra_head  = '<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>';
+$extra_head  = ($tab !== 'activity') ? '<script defer src="https://cdn.jsdelivr.net/npm/chart.js"></script>' : '';
 include 'includes/admin_nav.php';
 
 // Compile graphical data summaries
@@ -306,12 +373,8 @@ $chart_label_text = 'Count';
 $show_chart = true;
 
 if ($tab === 'students') {
-    $total_collected = 0;
-    $total_balance = 0;
-    foreach ($data as $row) {
-        $total_collected += (float)$row['total_collected'];
-        $total_balance += (float)$row['balance'];
-    }
+    $total_collected = (float)($students_summary['total_collected'] ?? 0);
+    $total_balance   = (float)($students_summary['total_balance'] ?? 0);
     $chart_type = 'doughnut';
     $chart_labels = ['Collected Fee (₹)', 'Outstanding Balance (₹)'];
     $chart_values = [$total_collected, $total_balance];
@@ -333,12 +396,11 @@ if ($tab === 'students') {
     $chart_label_text = 'Monthly Revenue (₹)';
 } elseif ($tab === 'payments') {
     $chart_type = 'doughnut';
-    $status_counts = ['Approved' => 0, 'Pending review' => 0, 'Rejected' => 0];
-    foreach ($data as $row) {
-        $st = $row['status'];
-        $label = ($st === 'approved' || $st === 'paid') ? 'Approved' : (($st === 'rejected') ? 'Rejected' : 'Pending review');
-        $status_counts[$label]++;
-    }
+    $status_counts = [
+        'Approved' => (int)($payments_summary['approved_cnt'] ?? 0),
+        'Pending review' => (int)($payments_summary['pending_cnt'] ?? 0),
+        'Rejected' => (int)($payments_summary['rejected_cnt'] ?? 0),
+    ];
     $chart_labels = array_keys($status_counts);
     $chart_values = array_values($status_counts);
     $chart_label_text = 'Submissions';
@@ -504,7 +566,7 @@ document.addEventListener("DOMContentLoaded", function() {
                 <?php endforeach; ?>
                 </tbody>
             </table>
-            <?php if (count($data) > 200): ?><div class="alert alert-info" style="margin:14px 16px;"><i class="fas fa-circle-info"></i><span>Showing the first 200 of <?php echo count($data); ?> rows - the Excel export contains everything.</span></div><?php endif; ?>
+            <?php if ($total_report_rows > 200): ?><div class="alert alert-info" style="margin:14px 16px;"><i class="fas fa-circle-info"></i><span>Showing the first 200 of <?php echo number_format($total_report_rows); ?> rows - the Excel export contains everything.</span></div><?php endif; ?>
 
         <?php elseif ($tab === 'courses'): ?>
             <table class="data-table">
@@ -556,7 +618,7 @@ document.addEventListener("DOMContentLoaded", function() {
                 <?php endforeach; ?>
                 </tbody>
             </table>
-            <?php if (count($data) > 200): ?><div class="alert alert-info" style="margin:14px 16px;"><i class="fas fa-circle-info"></i><span>Showing the first 200 of <?php echo count($data); ?> rows - the Excel export contains everything.</span></div><?php endif; ?>
+            <?php if ($total_report_rows > 200): ?><div class="alert alert-info" style="margin:14px 16px;"><i class="fas fa-circle-info"></i><span>Showing the first 200 of <?php echo number_format($total_report_rows); ?> rows - the Excel export contains everything.</span></div><?php endif; ?>
 
         <?php elseif ($tab === 'accounts'):
             $tot_gross = 0.0; $tot_ours = 0.0; $tot_cgst = 0.0; $tot_sgst = 0.0; $tot_pay = 0;

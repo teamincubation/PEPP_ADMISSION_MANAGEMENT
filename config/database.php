@@ -26,6 +26,182 @@ if (!defined('BIRTHDAY_CLAIM_HMAC_SECRET')) {
     define('BIRTHDAY_CLAIM_HMAC_SECRET', getenv('BIRTHDAY_CLAIM_HMAC_SECRET') ?: 'CHANGE_ME_BIRTHDAY');
 }
 
+// Centralized Version-Aware Schema Migration Constants & Per-PDO Metadata Caches
+if (!defined('PEPP_DB_SCHEMA_VERSION')) {
+    define('PEPP_DB_SCHEMA_VERSION', '2026.11.01.1');
+}
+if (!defined('PEPP_SQLITE_SCHEMA_VERSION')) {
+    define('PEPP_SQLITE_SCHEMA_VERSION', 20261101);
+}
+
+if (!function_exists('pepp_get_admin_setting')) {
+    function pepp_get_admin_setting(PDO $pdo, string $key, ?string $default = null): ?string {
+        $oid = spl_object_id($pdo);
+        if (!isset($GLOBALS['_pepp_settings_cache'][$oid])) {
+            $GLOBALS['_pepp_settings_cache'][$oid] = [];
+            $preloadKeys = [
+                'db_schema_version',
+                'whatsapp_outbound_mode',
+                'whatsapp_last_lazy_trigger',
+                'sidebar_menu_config',
+                'sidebar_auto_collapse',
+                'ld_schema_version',
+            ];
+            foreach ($preloadKeys as $pk) {
+                $GLOBALS['_pepp_settings_cache'][$oid][$pk] = null;
+            }
+            try {
+                $inList = "'" . implode("','", $preloadKeys) . "'";
+                $stmt = $pdo->query("SELECT setting_name, setting_value FROM admin_settings WHERE setting_name IN ($inList)");
+                if ($stmt) {
+                    while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+                        $GLOBALS['_pepp_settings_cache'][$oid][$row['setting_name']] = $row['setting_value'];
+                    }
+                }
+            } catch (Throwable $e) {
+                // admin_settings may not exist yet during initial bootstrap
+                unset($GLOBALS['_pepp_settings_cache'][$oid]);
+                return $default;
+            }
+        }
+
+        if (!array_key_exists($key, $GLOBALS['_pepp_settings_cache'][$oid])) {
+            try {
+                $stmt = $pdo->prepare("SELECT setting_value FROM admin_settings WHERE setting_name = ? LIMIT 1");
+                $stmt->execute([$key]);
+                $val = $stmt->fetchColumn();
+                $GLOBALS['_pepp_settings_cache'][$oid][$key] = ($val === false) ? null : (string)$val;
+            } catch (Throwable $e) {
+                return $default;
+            }
+        }
+
+        $cached = $GLOBALS['_pepp_settings_cache'][$oid][$key];
+        return ($cached === null || $cached === '') ? $default : (string)$cached;
+    }
+}
+
+if (!function_exists('pepp_set_admin_setting_cache')) {
+    function pepp_set_admin_setting_cache(PDO $pdo, string $key, ?string $value): void {
+        $oid = spl_object_id($pdo);
+        if (!isset($GLOBALS['_pepp_settings_cache'][$oid])) {
+            $GLOBALS['_pepp_settings_cache'][$oid] = [];
+        }
+        $GLOBALS['_pepp_settings_cache'][$oid][$key] = $value;
+    }
+}
+
+if (!function_exists('pepp_invalidate_table_cache')) {
+    function pepp_invalidate_table_cache(?PDO $pdo = null): void {
+        if ($pdo === null) {
+            $GLOBALS['_pepp_tables_cache'] = [];
+        } else {
+            unset($GLOBALS['_pepp_tables_cache'][spl_object_id($pdo)]);
+        }
+    }
+}
+
+if (!function_exists('pepp_table_exists')) {
+    function pepp_table_exists(PDO $pdo, string $table): bool {
+        $oid = spl_object_id($pdo);
+        $norm = strtolower(trim($table));
+        if ($norm === '' || !preg_match('/^[a-z0-9_]+$/', $norm)) {
+            return false;
+        }
+
+        if (!isset($GLOBALS['_pepp_tables_cache'][$oid])) {
+            $map = [];
+            try {
+                $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+                if ($driver === 'sqlite') {
+                    $stmt = $pdo->query("SELECT name FROM sqlite_master WHERE type='table'");
+                } else {
+                    $stmt = $pdo->query("SHOW TABLES");
+                }
+                if ($stmt) {
+                    while ($t = $stmt->fetchColumn()) {
+                        if ($t !== false && $t !== null) {
+                            $map[strtolower((string)$t)] = true;
+                        }
+                    }
+                }
+                $GLOBALS['_pepp_tables_cache'][$oid] = $map;
+            } catch (Throwable $e) {
+                return false;
+            }
+        }
+
+        if (!empty($GLOBALS['_pepp_tables_cache'][$oid][$norm])) {
+            return true;
+        }
+
+        // If schema bootstrap is not finalized (e.g. dynamic table creation inside tests), re-probe missing table once
+        if (empty($GLOBALS['_pepp_schema_ready'][$oid])) {
+            try {
+                $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+                if ($driver === 'sqlite') {
+                    $st = $pdo->prepare("SELECT name FROM sqlite_master WHERE type='table' AND lower(name) = ? LIMIT 1");
+                    $st->execute([$norm]);
+                    $found = (bool)$st->fetchColumn();
+                } else {
+                    $st = $pdo->prepare("SHOW TABLES LIKE ?");
+                    $st->execute([$norm]);
+                    $found = (bool)$st->fetchColumn();
+                }
+                if ($found) {
+                    $GLOBALS['_pepp_tables_cache'][$oid][$norm] = true;
+                    return true;
+                }
+            } catch (Throwable $e) {
+                return false;
+            }
+        }
+
+        return false;
+    }
+}
+
+if (!function_exists('admins_table_exists')) {
+    function admins_table_exists(PDO $pdo): bool {
+        return pepp_table_exists($pdo, 'admins');
+    }
+}
+
+if (!function_exists('reminders_table_exists')) {
+    function reminders_table_exists(PDO $pdo): bool {
+        return pepp_table_exists($pdo, 'reminders');
+    }
+}
+
+if (!function_exists('task_reminders_ensure_schema')) {
+    function task_reminders_ensure_schema(PDO $pdo): void {
+        $oid = spl_object_id($pdo);
+        $hasAllTaskTables = pepp_table_exists($pdo, 'reminders')
+            && pepp_table_exists($pdo, 'task_reminder_types')
+            && pepp_table_exists($pdo, 'task_reminder_notifications')
+            && pepp_table_exists($pdo, 'task_reminder_status_history');
+        if (!empty($GLOBALS['_pepp_schema_ready'][$oid]) && $hasAllTaskTables) {
+            return;
+        }
+        if ($hasAllTaskTables) {
+            try {
+                if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite') {
+                    $uv = (int)$pdo->query("PRAGMA user_version")->fetchColumn();
+                    if ($uv === PEPP_SQLITE_SCHEMA_VERSION) {
+                        $GLOBALS['_pepp_schema_ready'][$oid] = true;
+                        return;
+                    }
+                }
+            } catch (Throwable $e) {}
+        }
+
+        if (function_exists('ensure_task_reminders_schema')) {
+            ensure_task_reminders_schema($pdo);
+            pepp_invalidate_table_cache($pdo);
+        }
+    }
+}
+
 $force_mysql = (getenv('PEPP_USE_MYSQL') === '1' || (!empty($_ENV['PEPP_USE_MYSQL']) && $_ENV['PEPP_USE_MYSQL'] === '1'));
 $sqlite_env_path = getenv('PEPP_SQLITE_PATH') ?: ($_ENV['PEPP_SQLITE_PATH'] ?? ($_SERVER['PEPP_SQLITE_PATH'] ?? ''));
 
@@ -97,6 +273,17 @@ if ($is_local_dev) {
         }
 
         $conn = $pdo;
+        $is_persistent_sqlite = ($sqlite_file !== ':memory:' && $sqlite_file !== '');
+        if ($is_persistent_sqlite) {
+            try {
+                $uv = (int)$pdo->query("PRAGMA user_version")->fetchColumn();
+                if ($uv === PEPP_SQLITE_SCHEMA_VERSION) {
+                    $GLOBALS['_pepp_schema_ready'][spl_object_id($pdo)] = true;
+                    return;
+                }
+            } catch (Throwable $e) {}
+        }
+
         $pdo->exec("
             CREATE TABLE IF NOT EXISTS admin_settings (
                 setting_name TEXT PRIMARY KEY,
@@ -788,7 +975,17 @@ if ($is_local_dev) {
             try { $pdo->exec($alt_sql); } catch (Throwable $e) {}
         }
 
-        $pdo->exec(<<<'SQL_SEED'
+        $existing_users_count = 0;
+        if ($is_persistent_sqlite) {
+            try {
+                $existing_users_count = (int)$pdo->query("SELECT COUNT(*) FROM users")->fetchColumn();
+            } catch (Throwable $e) {
+                $existing_users_count = 0;
+            }
+        }
+
+        if (!$is_persistent_sqlite || $existing_users_count < 20) {
+            $pdo->exec(<<<'SQL_SEED'
             INSERT OR REPLACE INTO admin_settings (setting_name, setting_value) VALUES ('whatsapp_webhook_verify_token', 'test_verify_token');
             INSERT OR REPLACE INTO admin_settings (setting_name, setting_value) VALUES ('whatsapp_app_secret', 'test_app_secret');
 
@@ -862,7 +1059,18 @@ if ($is_local_dev) {
             '[{"id":"test_number","name":"Test Number","type":"text","textContent":"1","left":1215,"top":165,"width":120,"height":120,"fontFamily":"Google Sans Flex","fontSize":110,"fontWeight":"700","color":"#ffffff","textAlign":"center","lineHeight":1.0,"letterSpacing":0,"opacity":1,"rotate":0},{"id":"chapter_name","name":"Chapter Name","type":"text","textContent":"Test Chapter","left":290,"top":340,"width":800,"height":80,"fontFamily":"Google Sans Flex","fontSize":48,"fontWeight":"700","color":"#f59e0b","textAlign":"left","lineHeight":1.2,"letterSpacing":0,"opacity":1,"rotate":0},{"id":"rank_badge_1","name":"Rank 1 Badge","type":"text","textContent":"1st","left":125,"top":510,"width":90,"height":90,"fontFamily":"Google Sans Flex","fontSize":36,"fontWeight":"700","color":"#ffffff","textAlign":"center","lineHeight":1.0,"letterSpacing":0,"opacity":1,"rotate":0,"showMarker":true,"markerColor":"#eab308"},{"id":"rank_photo_1","name":"Rank 1 Photo","type":"photo","left":260,"top":470,"width":170,"height":170,"borderWidth":0,"borderColor":"#fecaca","mask":"rounded","opacity":1,"rotate":0},{"id":"rank_name_1","name":"Rank 1 Student Name","type":"text","textContent":"Student Name","left":480,"top":495,"width":800,"height":55,"fontFamily":"Google Sans Flex","fontSize":42,"fontWeight":"700","color":"#1e293b","textAlign":"left","lineHeight":1.2,"letterSpacing":0,"opacity":1,"rotate":0},{"id":"rank_institute_1","name":"Rank 1 Institute","type":"text","textContent":"College Name","left":480,"top":555,"width":800,"height":45,"fontFamily":"Google Sans Flex","fontSize":30,"fontWeight":"400","color":"#64748b","textAlign":"left","lineHeight":1.2,"letterSpacing":0,"opacity":1,"rotate":0},{"id":"metadata","name":"Metadata","type":"metadata","coordinate_mode":"native"}]',
             'system', DATETIME('now'));
 SQL_SEED
-        );
+            );
+        } else {
+            $pdo->exec("INSERT OR IGNORE INTO admins (id, username, password_hash, role, permissions, status) VALUES (1, 'admin', '', 'super_admin', 'ALL', 'active')");
+        }
+
+        if ($is_persistent_sqlite) {
+            pepp_invalidate_table_cache($pdo);
+            try {
+                $pdo->exec("PRAGMA user_version = " . (int)PEPP_SQLITE_SCHEMA_VERSION);
+            } catch (Throwable $e) {}
+            $GLOBALS['_pepp_schema_ready'][spl_object_id($pdo)] = true;
+        }
 
         return;
     } catch (Throwable $e) {
@@ -918,7 +1126,8 @@ $conn = $pdo;
     if (!function_exists('ensure_task_reminders_schema')) {
         function ensure_task_reminders_schema(PDO $pdo, bool $force = false): bool {
             static $task_schema_checked = false;
-            if ($task_schema_checked && !$force) {
+            $oid = spl_object_id($pdo);
+            if (($task_schema_checked || !empty($GLOBALS['_pepp_schema_ready'][$oid])) && !$force) {
                 return true;
             }
 
@@ -1270,20 +1479,11 @@ $conn = $pdo;
             }
 
             try {
-                // Check current schema version in database
-                $db_version = null;
-                try {
-                    $stmt_ver = $pdo->prepare("SELECT setting_value FROM admin_settings WHERE setting_name = 'db_schema_version' LIMIT 1");
-                    $stmt_ver->execute();
-                    $db_version = $stmt_ver->fetchColumn();
-                } catch (Exception $exVer) {
-                    // admin_settings table might not exist yet; will be created below
-                    $db_version = null;
-                }
+                // Check current schema version via per-PDO preloaded admin_settings cache
+                $db_version = pepp_get_admin_setting($pdo, 'db_schema_version');
 
                 if ($db_version === PEPP_DB_SCHEMA_VERSION && !$force) {
-                    // Always guarantee Task Reminders schema exists even on early return
-                    ensure_task_reminders_schema($pdo);
+                    $GLOBALS['_pepp_schema_ready'][spl_object_id($pdo)] = true;
                     $schema_verified_in_process = true;
                     return true;
                 }
@@ -2323,6 +2523,9 @@ $conn = $pdo;
                 ");
                 $stmt_set_ver->execute([PEPP_DB_SCHEMA_VERSION]);
             }
+            pepp_set_admin_setting_cache($pdo, 'db_schema_version', PEPP_DB_SCHEMA_VERSION);
+            pepp_invalidate_table_cache($pdo);
+            $GLOBALS['_pepp_schema_ready'][spl_object_id($pdo)] = true;
         } catch (Exception $exSaveVer) {
             error_log("Failed to save db_schema_version: " . $exSaveVer->getMessage());
         }

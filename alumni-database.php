@@ -910,18 +910,17 @@ input:checked + .slider:before {
                 <tr>
                     <td style="text-align: center;"><input type="checkbox" class="alumni-checkbox" value="<?php echo (int)$a['id']; ?>" onclick="updateBatchUI()"></td>
                     <td style="text-align: center;">
-                        <?php 
-                        $photo = $a['profile_photo'] ?: $a['user_photo'] ?: 'assets/img/default-avatar.svg';
-                        if (strpos($photo, 'uploads/') === 0 && !file_exists(__DIR__ . '/../' . $photo)) {
-                            // If relative upload path but doesn't exist, we fall back to user_photo or default
-                            $photo = $a['user_photo'] ?: 'assets/img/default-avatar.svg';
+                        <?php
+                        $rawAlumniPhoto = $a['profile_photo'] ?: ($a['user_photo'] ?: '');
+                        [$alumniDisk, $alumniMasterUrl, ] = pepp_resolve_master_photo_disk_and_url($rawAlumniPhoto);
+                        if ($alumniDisk === null && !empty($a['user_photo']) && $a['user_photo'] !== $rawAlumniPhoto) {
+                            $rawAlumniPhoto = $a['user_photo'];
+                            [$alumniDisk, $alumniMasterUrl, ] = pepp_resolve_master_photo_disk_and_url($rawAlumniPhoto);
                         }
-                        if (strpos($photo, 'uploads/') === 0 && !file_exists(__DIR__ . '/../' . $photo)) {
-                            $photo = 'assets/img/default-avatar.svg';
-                        }
-                        $photoUrl = (strpos($photo, 'uploads/') === 0) ? '../' . $photo : $photo;
+                        $thumbUrl = ($alumniDisk !== null) ? avatar_thumb_url($rawAlumniPhoto) : 'assets/img/default-avatar.svg';
+                        $photoUrl = ($alumniDisk !== null && $alumniMasterUrl !== null) ? $alumniMasterUrl : 'assets/img/default-avatar.svg';
                         ?>
-                        <img src="<?php echo e($photoUrl); ?>" onerror="this.src='assets/img/default-avatar.svg'; this.onerror=null;" style="width:40px; height:40px; border-radius:50%; object-fit:cover; border:2px solid var(--border); cursor:pointer;" onclick="viewPhoto('<?php echo e($photoUrl); ?>')" alt="Photo">
+                        <img src="<?php echo e($thumbUrl); ?>" width="40" height="40" loading="lazy" decoding="async" onerror="this.onerror=null;this.setAttribute('src','assets/img/default-avatar.svg');" style="width:40px; height:40px; border-radius:50%; object-fit:cover; border:2px solid var(--border); background:var(--muted,#f1f5f9); cursor:pointer;" onclick="viewPhoto('<?php echo e($photoUrl); ?>')" alt="Photo">
                     </td>
                     <td>
                         <div class="cell-main"><?php echo e($a['name'] ?: '-'); ?></div>

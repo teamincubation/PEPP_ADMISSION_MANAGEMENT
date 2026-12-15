@@ -245,8 +245,8 @@ class SecureDownloadManager {
         $html .= '<p><small>If the button above does not work, copy and paste the following link into your browser:<br>' . htmlspecialchars($downloadUrl) . '</small></p>';
 
         require_once __DIR__ . '/mail_queue.php';
-        $mail1 = pepp_enqueue_mail('incubation.ngo@gmail.com', $subject, $html, '', [], 'noreply@pepplearning.in', 'PEPP Learning', 10, 'monthly_backup_' . $targetMonth);
-        $mail2 = pepp_enqueue_mail('office@pepplearning.com', $subject, $html, '', [], 'noreply@pepplearning.in', 'PEPP Learning', 10, 'monthly_backup_' . $targetMonth);
+        $mail1 = pepp_enqueue_mail('incubation.ngo@gmail.com', $subject, $html, '', [], pepp_mail_from_address(), pepp_mail_from_name(), 10, 'monthly_backup_' . $targetMonth);
+        $mail2 = pepp_enqueue_mail('office@pepplearning.com', $subject, $html, '', [], pepp_mail_from_address(), pepp_mail_from_name(), 10, 'monthly_backup_' . $targetMonth);
 
         if ($mail1 === false || $mail2 === false) {
             error_log("SecureDownloadManager: Monthly backup email queue insertion failed. Aborting backup completion registration.");

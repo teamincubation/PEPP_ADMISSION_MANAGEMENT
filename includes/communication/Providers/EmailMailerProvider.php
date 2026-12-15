@@ -1,18 +1,29 @@
 <?php
 require_once __DIR__ . '/CommunicationProviderInterface.php';
-require_once dirname(dirname(__DIR__)) . '/mailer.php';
+require_once dirname(__DIR__, 3) . '/config/mail.php';
+require_once dirname(__DIR__, 2) . '/mailer.php';
 
 class EmailMailerProvider implements CommunicationProviderInterface {
     public function sendMessage($to, $subject, $bodyHtml, $bodyText = '', array $attachments = [], array $templateData = []) {
-        // Map attachments list for pepp_mail format
+        $attDecodeError = false;
+        $decodedAttachments = pepp_decode_attachment_items($attachments, $attDecodeError);
+        if ($attDecodeError) {
+            return [
+                'success' => false,
+                'error'   => 'Malformed base64 attachment payload'
+            ];
+        }
+
+        // Preserve filename, MIME type, disposition, and attachment metadata for SMTP dispatch
         $mappedAttachments = [];
-        foreach ($attachments as $att) {
-            if (isset($att['bytes'])) {
-                $mappedAttachments[] = [
-                    'name'  => $att['name'] ?? 'file.pdf',
-                    'bytes' => $att['bytes'],
-                    'type'  => $att['type'] ?? 'application/pdf'
-                ];
+        foreach ($decodedAttachments as $att) {
+            if (array_key_exists('bytes', $att) && $att['bytes'] !== null) {
+                $mappedItem = $att;
+                $mappedItem['name']        = $att['name'] ?? 'file.pdf';
+                $mappedItem['bytes']       = (string)$att['bytes'];
+                $mappedItem['type']        = $att['type'] ?? 'application/pdf';
+                $mappedItem['disposition'] = $att['disposition'] ?? 'attachment';
+                $mappedAttachments[] = $mappedItem;
             }
         }
 

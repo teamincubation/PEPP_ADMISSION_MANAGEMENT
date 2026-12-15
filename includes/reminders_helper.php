@@ -2622,7 +2622,7 @@ function reminders_email($recipients, $r) {
 
     require_once __DIR__ . '/mailer.php';
     try {
-        pepp_mail($to, $subject, $html, $text, [], 'noreply@pepplearning.in', 'PEPP Learning');
+        pepp_mail($to, $subject, $html, $text, [], pepp_mail_from_address(), pepp_mail_from_name());
     } catch (Exception $e) {
         error_log('reminder mail: ' . $e->getMessage());
     }

@@ -327,8 +327,9 @@ let conversationsData = [];
 let csrfToken = '<?php echo csrf_token(); ?>';
 document.addEventListener('DOMContentLoaded', () => {
     loadConversations();
-    // Poll for new messages every 5 seconds
+    // Poll for new messages every 5 seconds (paused while browser tab is hidden)
     setInterval(() => {
+        if (document.hidden) return;
         loadConversations(true);
         if (currentConversationId) {
             loadMessages(currentConversationId, true);

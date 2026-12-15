@@ -5,6 +5,9 @@
     RewriteEngine On
     RewriteCond %{HTTPS} off
     RewriteRule ^(.*)$ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
+
+    # Defense-in-depth: block HTTP access to .git metadata directories (preserves /.well-known/)
+    RewriteRule (^|/)\.git(/|$) - [F,L]
 </IfModule>
 
 # ----------------------------------------------------------------------
@@ -33,6 +36,51 @@
 Options -Indexes
 
 # ----------------------------------------------------------------------
+# Block HTTP access to environment, Git, server config, and secret dotfiles
+# ----------------------------------------------------------------------
+<FilesMatch "(?i)^\.(env|git|ht|user\.ini|ds_store)">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order Deny,Allow
+        Deny from all
+    </IfModule>
+</FilesMatch>
+
+# ----------------------------------------------------------------------
 # Enable PATH_INFO for clean PHP URLs (e.g. birthday-rewards.php/{id})
 # ----------------------------------------------------------------------
 AcceptPathInfo On
+
+# ----------------------------------------------------------------------
+# Stage 1C / Gate 3 Hardening: Block SQL, databases, archives, backups,
+# logs, shell scripts, markdown docs, and internal repository metadata.
+# (Preserves AcceptPathInfo, APIs, download controllers, uploads/* images,
+#  alumni-sample.csv, lead-sample.csv, and public_updates/robots.txt)
+# ----------------------------------------------------------------------
+<FilesMatch "(?i)(\.(sql|sqlite|sqlite3|db|zip|tar|gz|tgz|bak|old|orig|tmp|swp|log|ini|sh|md|bak_.*)$|^(error_log|php_errors\.log|debug-bg-output\.txt|README\.txt|UPLOAD-THESE\.txt|package\.json|composer\.json|composer\.lock)$)">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order Deny,Allow
+        Deny from all
+    </IfModule>
+</FilesMatch>
+
+# ----------------------------------------------------------------------
+# Stage 1C / Gate 3 Defense-in-Depth: Block HTTP access to root debug,
+# test, audit, and diagnostic PHP scripts (until Stage 2 git rm).
+# Note: cron-backlog-classify.php is intentionally excluded pending
+# conclusive external-cron verification (Gate 3B).
+# ----------------------------------------------------------------------
+<FilesMatch "(?i)^(debug-.*|test[-_].*|production_study_reports_audit|audit-diagnostic|git-deploy-audit|diagnostic_study_plans|fix-faculty-event-mappings|reminders-check|inspect-study-completions|example-page|system-check|clear-opcache)\.php$">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order Deny,Allow
+        Deny from all
+    </IfModule>
+</FilesMatch>

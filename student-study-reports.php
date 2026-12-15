@@ -1911,61 +1911,150 @@ if ($source === 'courses' && !$isMentoringReport) {
         )
     ";
 
-    $kpis = [
-        'total_students' => db_count($pdo, "SELECT COUNT(*) FROM users u WHERE u.status = 'approved' AND $assigned_plans_subquery"),
-        'active_students' => db_count($pdo, "
-            SELECT COUNT(DISTINCT u.email)
+    $today_ymd_ssr = date('Y-m-d');
+    $today_start_ssr = $today_ymd_ssr . ' 00:00:00';
+    $today_end_ssr   = $today_ymd_ssr . ' 23:59:59';
+    $ts_30s_ssr      = date('Y-m-d H:i:s', time() - 30);
+    $ts_7d_ssr       = date('Y-m-d H:i:s', time() - 7 * 86400);
+    $ts_30d_ssr      = date('Y-m-d H:i:s', time() - 30 * 86400);
+
+    // Consolidate user counts (2 -> 1 query)
+    $usr_kpi_row = ['total_students' => 0, 'total_courses' => 0];
+    try {
+        $usr_kpi_row = $pdo->query("
+            SELECT
+                COUNT(*) AS total_students,
+                COUNT(DISTINCT CASE WHEN u.pepp_course IS NOT NULL AND u.pepp_course != '' THEN u.pepp_course END) AS total_courses
+            FROM users u
+            WHERE u.status = 'approved' AND $assigned_plans_subquery
+        ")->fetch(PDO::FETCH_ASSOC) ?: $usr_kpi_row;
+    } catch (Exception $e) {}
+
+    // Consolidate plan & activity metadata counts (5 -> 1 query)
+    $meta_kpi_row = ['total_study_plans' => 0, 'active_study_plans' => 0, 'total_assignments' => 0, 'total_faculty' => 0, 'upcoming_sessions' => 0];
+    try {
+        $meta_kpi_row = $pdo->query("
+            SELECT
+                (SELECT COUNT(*) FROM study_plans WHERE is_deleted = 0) AS total_study_plans,
+                (SELECT COUNT(DISTINCT sp.id) FROM study_plans sp LEFT JOIN study_plan_assignments sa ON sp.id = sa.study_plan_id WHERE sp.status = 'published' AND sp.is_deleted = 0 AND (sa.is_deleted = 0 OR sa.is_deleted IS NULL) AND sp.start_date <= '{$today_ymd_ssr}' AND sp.end_date >= '{$today_ymd_ssr}') AS active_study_plans,
+                (SELECT COUNT(*) FROM study_plan_assignments WHERE is_deleted = 0) AS total_assignments,
+                (SELECT COUNT(DISTINCT faculty) FROM study_plan_activities WHERE faculty IS NOT NULL AND faculty != '' AND is_deleted = 0) AS total_faculty,
+                (SELECT COUNT(*) FROM study_plan_activities WHERE activity_date >= '{$today_ymd_ssr}' AND is_deleted = 0) AS upcoming_sessions
+        ")->fetch(PDO::FETCH_ASSOC) ?: $meta_kpi_row;
+    } catch (Exception $e) {}
+
+    // Consolidate study_plan_analytics scans into 1 sargable pass (9 -> 1 query; replaces DATE(an.created_at) and redundant OR-join)
+    $anal_kpi_row = [
+        'active_students' => 0, 'learning_started' => 0, 'total_checklist_completions' => 0,
+        'total_views' => 0, 'total_downloads' => 0, 'active_today' => 0,
+        'active_weekly' => 0, 'active_monthly' => 0, 'logins_today' => 0
+    ];
+    try {
+        $anal_kpi_row = $pdo->query("
+            SELECT
+                COUNT(DISTINCT CASE WHEN an.created_at >= '{$ts_30s_ssr}' THEN u.email END) AS active_students,
+                COUNT(DISTINCT CASE WHEN an.action_type = 'complete_activity' AND an.completion_status = 'completed' THEN u.email END) AS learning_started,
+                COALESCE(SUM(CASE WHEN an.action_type = 'complete_activity' AND an.completion_status = 'completed' THEN 1 ELSE 0 END), 0) AS total_checklist_completions,
+                COALESCE(SUM(CASE WHEN an.action_type = 'view' THEN 1 ELSE 0 END), 0) AS total_views,
+                COALESCE(SUM(CASE WHEN an.action_type = 'download' THEN 1 ELSE 0 END), 0) AS total_downloads,
+                COUNT(DISTINCT CASE WHEN an.created_at >= '{$today_start_ssr}' AND an.created_at <= '{$today_end_ssr}' THEN u.email END) AS active_today,
+                COUNT(DISTINCT CASE WHEN an.created_at >= '{$ts_7d_ssr}' THEN u.email END) AS active_weekly,
+                COUNT(DISTINCT CASE WHEN an.created_at >= '{$ts_30d_ssr}' THEN u.email END) AS active_monthly,
+                COALESCE(SUM(CASE WHEN an.action_type = 'view' AND an.created_at >= '{$today_start_ssr}' AND an.created_at <= '{$today_end_ssr}' THEN 1 ELSE 0 END), 0) AS logins_today
             FROM study_plan_analytics an
             JOIN users u ON an.student_email = u.email
-            WHERE u.status = 'approved' AND an.created_at >= DATE_SUB(NOW(), INTERVAL 30 SECOND) AND $assigned_plans_subquery
-        "),
-        'total_courses' => db_count($pdo, "SELECT COUNT(DISTINCT u.pepp_course) FROM users u WHERE u.pepp_course IS NOT NULL AND u.pepp_course != '' AND u.status = 'approved' AND $assigned_plans_subquery"),
-        'total_study_plans' => db_count($pdo, "SELECT COUNT(*) FROM study_plans WHERE is_deleted = 0"),
-        'active_study_plans' => db_count($pdo, "
-            SELECT COUNT(DISTINCT sp.id)
-            FROM study_plans sp
-            LEFT JOIN study_plan_assignments sa ON sp.id = sa.study_plan_id
-            WHERE sp.status = 'published' AND sp.is_deleted = 0 AND (sa.is_deleted = 0 OR sa.is_deleted IS NULL)
-              AND sp.start_date <= CURDATE() AND sp.end_date >= CURDATE()
-        "),
-        'total_assignments' => db_count($pdo, "SELECT COUNT(*) FROM study_plan_assignments WHERE is_deleted = 0"),
-        'learning_started' => db_count($pdo, "SELECT COUNT(DISTINCT u.email) FROM users u JOIN study_plan_analytics an ON u.email = an.student_email LEFT JOIN study_plan_activities act ON ((an.activity_uid = act.activity_uid AND act.activity_uid IS NOT NULL AND act.activity_uid != '') OR (an.activity_id = act.id AND (an.activity_uid IS NULL OR an.activity_uid = '' OR act.activity_uid IS NULL OR act.activity_uid = ''))) WHERE u.status = 'approved' AND an.action_type = 'complete_activity' AND an.completion_status = 'completed' AND (act.id IS NULL OR act.is_deleted = 0 OR act.is_deleted = 1) AND $assigned_plans_subquery"),
-        'total_checklist_completions' => db_count($pdo, "SELECT COUNT(*) FROM study_plan_analytics an JOIN users u ON an.student_email = u.email LEFT JOIN study_plan_activities act ON ((an.activity_uid = act.activity_uid AND act.activity_uid IS NOT NULL AND act.activity_uid != '') OR (an.activity_id = act.id AND (an.activity_uid IS NULL OR an.activity_uid = '' OR act.activity_uid IS NULL OR act.activity_uid = ''))) WHERE u.status = 'approved' AND an.action_type = 'complete_activity' AND an.completion_status = 'completed' AND (act.id IS NULL OR act.is_deleted = 0 OR act.is_deleted = 1) AND $assigned_plans_subquery"),
-        'total_views' => db_count($pdo, "SELECT COUNT(*) FROM study_plan_analytics an JOIN users u ON an.student_email = u.email WHERE u.status = 'approved' AND an.action_type = 'view' AND $assigned_plans_subquery"),
-        'total_downloads' => db_count($pdo, "SELECT COUNT(*) FROM study_plan_analytics an JOIN users u ON an.student_email = u.email WHERE u.status = 'approved' AND an.action_type = 'download' AND $assigned_plans_subquery"),
-        'active_today' => db_count($pdo, "SELECT COUNT(DISTINCT u.email) FROM study_plan_analytics an JOIN users u ON an.student_email = u.email WHERE u.status = 'approved' AND DATE(an.created_at) = CURDATE() AND $assigned_plans_subquery"),
-        'active_weekly' => db_count($pdo, "SELECT COUNT(DISTINCT u.email) FROM study_plan_analytics an JOIN users u ON an.student_email = u.email WHERE u.status = 'approved' AND an.created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY) AND $assigned_plans_subquery"),
-        'active_monthly' => db_count($pdo, "SELECT COUNT(DISTINCT u.email) FROM study_plan_analytics an JOIN users u ON an.student_email = u.email WHERE u.status = 'approved' AND an.created_at >= DATE_SUB(NOW(), INTERVAL 30 DAY) AND $assigned_plans_subquery"),
-        'logins_today' => db_count($pdo, "SELECT COUNT(*) FROM study_plan_analytics an JOIN users u ON an.student_email = u.email WHERE u.status = 'approved' AND an.action_type = 'view' AND DATE(an.created_at) = CURDATE() AND $assigned_plans_subquery"),
-        'total_faculty' => db_count($pdo, "SELECT COUNT(DISTINCT faculty) FROM study_plan_activities WHERE faculty IS NOT NULL AND faculty != '' AND is_deleted = 0"),
-        'pending_activities' => db_count($pdo, "SELECT COUNT(*) FROM study_plan_activities a LEFT JOIN study_plan_analytics an ON ((an.activity_uid = a.activity_uid AND a.activity_uid IS NOT NULL AND a.activity_uid != '') OR (an.activity_id = a.id AND (an.activity_uid IS NULL OR an.activity_uid = '' OR a.activity_uid IS NULL OR a.activity_uid = ''))) AND an.action_type = 'complete_activity' AND an.completion_status = 'completed' WHERE a.is_deleted = 0 AND an.id IS NULL"),
-        'upcoming_sessions' => db_count($pdo, "SELECT COUNT(*) FROM study_plan_activities WHERE activity_date >= CURDATE() AND is_deleted = 0")
+            WHERE u.status = 'approved' AND $assigned_plans_subquery
+        ")->fetch(PDO::FETCH_ASSOC) ?: $anal_kpi_row;
+    } catch (Exception $e) {}
+
+    // Replace OR-join on pending_activities with index-friendly NOT EXISTS subqueries
+    $pending_act_cnt = db_count($pdo, "
+        SELECT COUNT(*)
+        FROM study_plan_activities a
+        WHERE a.is_deleted = 0
+          AND NOT EXISTS (
+              SELECT 1 FROM study_plan_analytics an
+              WHERE a.activity_uid IS NOT NULL AND a.activity_uid != ''
+                AND an.activity_uid = a.activity_uid
+                AND an.action_type = 'complete_activity' AND an.completion_status = 'completed'
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM study_plan_analytics an2
+              WHERE an2.activity_id = a.id
+                AND (an2.activity_uid IS NULL OR an2.activity_uid = '' OR a.activity_uid IS NULL OR a.activity_uid = '')
+                AND an2.action_type = 'complete_activity' AND an2.completion_status = 'completed'
+          )
+    ");
+
+    $kpis = [
+        'total_students'              => (int)($usr_kpi_row['total_students'] ?? 0),
+        'active_students'             => (int)($anal_kpi_row['active_students'] ?? 0),
+        'total_courses'               => (int)($usr_kpi_row['total_courses'] ?? 0),
+        'total_study_plans'           => (int)($meta_kpi_row['total_study_plans'] ?? 0),
+        'active_study_plans'          => (int)($meta_kpi_row['active_study_plans'] ?? 0),
+        'total_assignments'           => (int)($meta_kpi_row['total_assignments'] ?? 0),
+        'learning_started'            => (int)($anal_kpi_row['learning_started'] ?? 0),
+        'total_checklist_completions' => (int)($anal_kpi_row['total_checklist_completions'] ?? 0),
+        'total_views'                 => (int)($anal_kpi_row['total_views'] ?? 0),
+        'total_downloads'             => (int)($anal_kpi_row['total_downloads'] ?? 0),
+        'active_today'                => (int)($anal_kpi_row['active_today'] ?? 0),
+        'active_weekly'               => (int)($anal_kpi_row['active_weekly'] ?? 0),
+        'active_monthly'              => (int)($anal_kpi_row['active_monthly'] ?? 0),
+        'logins_today'                => (int)($anal_kpi_row['logins_today'] ?? 0),
+        'total_faculty'               => (int)($meta_kpi_row['total_faculty'] ?? 0),
+        'pending_activities'          => $pending_act_cnt,
+        'upcoming_sessions'           => (int)($meta_kpi_row['upcoming_sessions'] ?? 0),
     ];
 
-    // Calculated metrics
+    // Calculated metrics (pre-aggregated counts avoid O(users * assignments * activities) nested-loop scan)
     $total_available_tasks = db_count($pdo, "
-        SELECT COUNT(*)
-        FROM users u
-        JOIN study_plan_assignments sa ON (
-            sa.assignment_type = 'all' OR
-            (sa.assignment_type = 'course' AND sa.assigned_value = u.pepp_course) OR
-            (sa.assignment_type = 'batch' AND sa.assigned_value = u.pepp_academic_year) OR
-            (sa.assignment_type = 'student' AND sa.assigned_value = u.user_id)
-        )
-        JOIN study_plans sp ON sa.study_plan_id = sp.id
-        JOIN study_plan_activities act ON sp.id = act.study_plan_id
-        WHERE u.status = 'approved' AND sp.status = 'published' AND act.is_deleted = 0
+        SELECT COALESCE(SUM(plan_acts.act_cnt * matched_users.u_cnt), 0)
+        FROM study_plan_assignments sa
+        JOIN study_plans sp ON sa.study_plan_id = sp.id AND sp.status = 'published'
+        JOIN (
+            SELECT study_plan_id, COUNT(*) AS act_cnt
+            FROM study_plan_activities
+            WHERE is_deleted = 0
+            GROUP BY study_plan_id
+        ) plan_acts ON plan_acts.study_plan_id = sp.id
+        JOIN (
+            SELECT 'all' AS a_type, '' AS a_val, COUNT(*) AS u_cnt
+            FROM users WHERE status = 'approved'
+            UNION ALL
+            SELECT 'course' AS a_type, pepp_course AS a_val, COUNT(*) AS u_cnt
+            FROM users WHERE status = 'approved' AND pepp_course IS NOT NULL GROUP BY pepp_course
+            UNION ALL
+            SELECT 'batch' AS a_type, pepp_academic_year AS a_val, COUNT(*) AS u_cnt
+            FROM users WHERE status = 'approved' AND pepp_academic_year IS NOT NULL GROUP BY pepp_academic_year
+            UNION ALL
+            SELECT 'student' AS a_type, user_id AS a_val, COUNT(*) AS u_cnt
+            FROM users WHERE status = 'approved' AND user_id IS NOT NULL GROUP BY user_id
+        ) matched_users ON sa.assignment_type = matched_users.a_type
+                       AND (sa.assignment_type = 'all' OR sa.assigned_value = matched_users.a_val)
     ");
 
     $total_completed_tasks = db_count($pdo, "
         SELECT COUNT(*)
         FROM study_plan_analytics an
         JOIN users u ON an.student_email = u.email
-        JOIN study_plan_activities act ON (
-            (an.activity_uid = act.activity_uid AND act.activity_uid IS NOT NULL AND act.activity_uid != '')
-            OR (an.activity_id = act.id AND (an.activity_uid IS NULL OR an.activity_uid = '' OR act.activity_uid IS NULL OR act.activity_uid = ''))
-        )
-        WHERE u.status = 'approved' AND an.study_plan_id = act.study_plan_id AND an.action_type = 'complete_activity' AND an.completion_status = 'completed' AND act.is_deleted = 0 AND $assigned_plans_subquery
+        WHERE u.status = 'approved'
+          AND an.action_type = 'complete_activity'
+          AND an.completion_status = 'completed'
+          AND $assigned_plans_subquery
+          AND (
+              EXISTS (
+                  SELECT 1 FROM study_plan_activities act
+                  WHERE act.study_plan_id = an.study_plan_id AND act.is_deleted = 0
+                    AND an.activity_uid IS NOT NULL AND an.activity_uid != ''
+                    AND act.activity_uid = an.activity_uid
+              )
+              OR EXISTS (
+                  SELECT 1 FROM study_plan_activities act2
+                  WHERE act2.study_plan_id = an.study_plan_id AND act2.is_deleted = 0
+                    AND act2.id = an.activity_id
+                    AND (an.activity_uid IS NULL OR an.activity_uid = '' OR act2.activity_uid IS NULL OR act2.activity_uid = '')
+              )
+          )
     ");
 
     $kpis['attendance_pct'] = $total_available_tasks > 0 ? round(($total_completed_tasks / $total_available_tasks) * 100) : 0;
@@ -1993,8 +2082,8 @@ $page_title = 'Performance & Analytics Intelligence';
 $page_sub = 'Enterprise analytics, performance dashboards, and activities tracking portal';
 $active_page = 'student-study-reports';
 $extra_head = '
-<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 ';
 
 include 'includes/admin_nav.php';
@@ -7515,5 +7604,4 @@ include 'includes/admin_nav.php';
         });
     }
 </script>
-</body>
-</html>
+<?php include 'includes/admin_footer.php'; ?>

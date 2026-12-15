@@ -96,20 +96,25 @@ $GLOBALS['ADMIN_PAGES'] = [
 ];
 
 /* ── Does the multi-admin system exist yet? (graceful pre-migration mode) ── */
-function admins_table_exists($pdo) {
-    static $exists = null;
-    if ($exists === null) {
-        try {
-            $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
-            if ($driver === 'sqlite') {
-                $exists = (bool)$pdo->query("SELECT name FROM sqlite_master WHERE type='table' AND name='admins'")->fetchColumn();
-            } else {
-                $exists = (bool)$pdo->query("SHOW TABLES LIKE 'admins'")->fetchColumn();
-            }
+if (!function_exists('admins_table_exists')) {
+    function admins_table_exists($pdo) {
+        if ($pdo instanceof PDO && function_exists('pepp_table_exists')) {
+            return pepp_table_exists($pdo, 'admins');
         }
-        catch (Exception $e) { $exists = false; }
+        static $exists = null;
+        if ($exists === null) {
+            try {
+                $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+                if ($driver === 'sqlite') {
+                    $exists = (bool)$pdo->query("SELECT name FROM sqlite_master WHERE type='table' AND name='admins'")->fetchColumn();
+                } else {
+                    $exists = (bool)$pdo->query("SHOW TABLES LIKE 'admins'")->fetchColumn();
+                }
+            }
+            catch (Exception $e) { $exists = false; }
+        }
+        return $exists;
     }
-    return $exists;
 }
 function ensure_credential_visibility_column($pdo) {
     if (!admins_table_exists($pdo)) return;
@@ -295,6 +300,9 @@ if (!function_exists('can_copy_bank_credentials')) {
  * Cached per-request. Defaults to 'manual' for safety.
  */
 function whatsapp_outbound_mode($pdo) {
+    if ($pdo instanceof PDO && function_exists('pepp_get_admin_setting')) {
+        return pepp_get_admin_setting($pdo, 'whatsapp_outbound_mode', 'manual') ?: 'manual';
+    }
     static $mode = null;
     if ($mode === null) {
         try {
@@ -448,10 +456,7 @@ if (isset($_SESSION['admin_logged_in']) && $_SESSION['admin_logged_in'] === true
             elseif (in_array($low_page, ['settings.php'], true)) $cur_sec = 'Settings';
             elseif (in_array($low_page, ['admin-management.php', 'employee-management.php', 'admin-activity.php', 'reports.php', 'email-reports.php'], true)) $cur_sec = 'Admin Panel';
 
-            // Update presence
-            update_presence_state($pdo, $cur_page, $cur_sec, $cur_sec, 0); // 0 = active
-
-            // Log page view if it's a normal page load (not AJAX/API)
+            // Log page view & presence only on normal page loads (not AJAX/API; api/heartbeat.php updates presence directly)
             $is_ajax = (!empty($_SERVER['HTTP_X_REQUESTED_WITH']) && strtolower($_SERVER['HTTP_X_REQUESTED_WITH']) === 'xmlhttprequest')
                        || (isset($_SERVER['HTTP_ACCEPT']) && strpos(strtolower($_SERVER['HTTP_ACCEPT']), 'application/json') !== false);
 
@@ -459,7 +464,15 @@ if (isset($_SESSION['admin_logged_in']) && $_SESSION['admin_logged_in'] === true
             $is_api = (strpos($req_uri, '/api/') !== false || strpos($req_uri, 'api/v1/') !== false || strpos($req_uri, 'api-') !== false || strpos($req_uri, 'heartbeat') !== false);
 
             if (!$is_ajax && !$is_api) {
+                $now_ts = time();
+                if (($_SESSION['_last_presence_page'] ?? '') !== $cur_page || ($now_ts - (int)($_SESSION['_last_presence_ts'] ?? 0)) >= 20) {
+                    update_presence_state($pdo, $cur_page, $cur_sec, $cur_sec, 0); // 0 = active
+                    $_SESSION['_last_presence_page'] = $cur_page;
+                    $_SESSION['_last_presence_ts'] = $now_ts;
+                }
                 log_page_view($pdo, $cur_page, $cur_sec, $cur_sec);
+                $_SESSION['last_hb_page'] = $cur_page;
+                $_SESSION['last_hb_idle'] = 0;
             }
         } catch (Exception $e) {
             error_log('admin presence log failed: ' . $e->getMessage());
@@ -1050,19 +1063,39 @@ function format_financial($amount, $decimals = 2, $currency = '₹', $scope = 'f
 
 
 function ld_tables_exist($pdo) {
-    static $exists = null;
-    if ($exists === null) {
+    static $existsByConn = [];
+    if (!$pdo) {
+        return false;
+    }
+    $oid = spl_object_id($pdo);
+    if (!array_key_exists($oid, $existsByConn)) {
         try {
             $tables = ['ld_work_courses', 'ld_work_modes', 'ld_tasks', 'ld_task_topics', 'ld_task_audit'];
             foreach ($tables as $tbl) {
                 $has = false;
-                try {
-                    $has = (bool)$pdo->query("SELECT 1 FROM `$tbl` LIMIT 1");
-                } catch (Exception $e) {}
+                if (function_exists('pepp_table_exists')) {
+                    $has = pepp_table_exists($pdo, $tbl);
+                } else {
+                    try {
+                        $has = (bool)$pdo->query("SELECT 1 FROM `$tbl` LIMIT 1");
+                    } catch (Exception $e) {}
+                }
                 if (!$has) {
-                    $exists = false;
+                    $existsByConn[$oid] = false;
                     return false;
                 }
+            }
+
+            $ldTargetVer = '2026.11.01.1';
+            if (
+                function_exists('pepp_get_admin_setting') &&
+                function_exists('pepp_table_exists') &&
+                pepp_get_admin_setting($pdo, 'ld_schema_version') === $ldTargetVer &&
+                pepp_table_exists($pdo, 'ld_intern_payments') &&
+                pepp_table_exists($pdo, 'ld_intern_payment_items')
+            ) {
+                $existsByConn[$oid] = true;
+                return true;
             }
 
             // Helper to check if a column exists
@@ -1263,12 +1296,29 @@ function ld_tables_exist($pdo) {
                 }
             }
 
-            $exists = true;
+            if (function_exists('pepp_invalidate_table_cache')) {
+                pepp_invalidate_table_cache($pdo);
+            }
+            try {
+                $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+                if ($driver === 'sqlite') {
+                    $pdo->prepare("INSERT OR REPLACE INTO admin_settings (setting_name, setting_value) VALUES ('ld_schema_version', ?)")
+                        ->execute([$ldTargetVer]);
+                } else {
+                    $pdo->prepare("INSERT INTO admin_settings (setting_name, setting_value) VALUES ('ld_schema_version', ?) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)")
+                        ->execute([$ldTargetVer]);
+                }
+                if (function_exists('pepp_set_admin_setting_cache')) {
+                    pepp_set_admin_setting_cache($pdo, 'ld_schema_version', $ldTargetVer);
+                }
+            } catch (Exception $e) {}
+
+            $existsByConn[$oid] = true;
         } catch (Exception $e) {
-            $exists = false;
+            $existsByConn[$oid] = false;
         }
     }
-    return $exists;
+    return $existsByConn[$oid];
 }
 
 function is_ld_task_locked($pdo, $intern_id, $task_date) {

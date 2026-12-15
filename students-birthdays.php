@@ -503,7 +503,7 @@ include 'includes/admin_nav.php';
 ?>
 
 <link href="https://cdn.jsdelivr.net/npm/quill@2.0.2/dist/quill.snow.css" rel="stylesheet" />
-<script src="https://cdn.jsdelivr.net/npm/quill@2.0.2/dist/quill.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/quill@2.0.2/dist/quill.js"></script>
 
 <style>
 .birthday-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; margin-bottom: 28px; }
@@ -818,10 +818,12 @@ include 'includes/admin_nav.php';
         <?php foreach ($todayBirthdays as $bday): ?>
             <div class="bday-card" id="bday-card-<?php echo e($bday['user_id']); ?>">
                 <?php
-                $photoPath = $bday['user_photo'] ? '../uploads/' . $bday['user_photo'] : '';
+                [$bdayDisk, , ] = pepp_resolve_master_photo_disk_and_url($bday['user_photo'] ?? null);
                 $initials = strtoupper(substr($bday['name'] ?? 'S', 0, 1));
-                if ($photoPath && file_exists($photoPath)): ?>
-                    <img class="bday-avatar" src="<?php echo e($photoPath); ?>" alt="<?php echo e($bday['name']); ?>">
+                if ($bdayDisk !== null):
+                    $photoPath = avatar_thumb_url($bday['user_photo']);
+                ?>
+                    <img class="bday-avatar" src="<?php echo e($photoPath); ?>" width="48" height="48" loading="lazy" decoding="async" onerror="this.onerror=null;this.setAttribute('src','assets/img/default-avatar.svg');" alt="<?php echo e($bday['name']); ?>">
                 <?php else: ?>
                     <div class="bday-avatar-placeholder"><?php echo $initials; ?></div>
                 <?php endif; ?>
@@ -923,10 +925,12 @@ include 'includes/admin_nav.php';
         <?php foreach ($upcomingBirthdays as $bday): ?>
             <div class="bday-card">
                 <?php
-                $photoPath = $bday['user_photo'] ? '../uploads/' . $bday['user_photo'] : '';
+                [$bdayDisk, , ] = pepp_resolve_master_photo_disk_and_url($bday['user_photo'] ?? null);
                 $initials = strtoupper(substr($bday['name'] ?? 'S', 0, 1));
-                if ($photoPath && file_exists($photoPath)): ?>
-                    <img class="bday-avatar" src="<?php echo e($photoPath); ?>" alt="<?php echo e($bday['name']); ?>">
+                if ($bdayDisk !== null):
+                    $photoPath = avatar_thumb_url($bday['user_photo']);
+                ?>
+                    <img class="bday-avatar" src="<?php echo e($photoPath); ?>" width="48" height="48" loading="lazy" decoding="async" onerror="this.onerror=null;this.setAttribute('src','assets/img/default-avatar.svg');" alt="<?php echo e($bday['name']); ?>">
                 <?php else: ?>
                     <div class="bday-avatar-placeholder"><?php echo $initials; ?></div>
                 <?php endif; ?>
@@ -1023,15 +1027,21 @@ include 'includes/admin_nav.php';
                 <div class="form-group">
                     <label>WhatsApp Header Image (for birthday greeting)</label>
                     <input type="file" name="birthday_header_image" accept="image/jpeg,image/png,image/webp">
-                    <?php if (!empty($settings['birthday_header_image'])): ?>
-                        <img class="image-preview" src="../<?php echo e($settings['birthday_header_image']); ?>" alt="Header Image">
+                    <?php if (!empty($settings['birthday_header_image'])):
+                        [, $bdayHdrUrl, ] = pepp_resolve_master_photo_disk_and_url($settings['birthday_header_image']);
+                        $bdayHdrSrc = $bdayHdrUrl ?: ('../' . ltrim((string)preg_replace('#^(\.\./)+#', '', $settings['birthday_header_image']), '/'));
+                    ?>
+                        <img class="image-preview" src="<?php echo e($bdayHdrSrc); ?>" loading="lazy" decoding="async" alt="Header Image">
                     <?php endif; ?>
                 </div>
                 <div class="form-group">
                     <label>Reward Voucher Image (shown on claim page)</label>
                     <input type="file" name="reward_voucher_image" accept="image/jpeg,image/png,image/webp">
-                    <?php if (!empty($settings['reward_voucher_image'])): ?>
-                        <img class="image-preview" src="../<?php echo e($settings['reward_voucher_image']); ?>" alt="Voucher Image">
+                    <?php if (!empty($settings['reward_voucher_image'])):
+                        [, $bdayVchUrl, ] = pepp_resolve_master_photo_disk_and_url($settings['reward_voucher_image']);
+                        $bdayVchSrc = $bdayVchUrl ?: ('../' . ltrim((string)preg_replace('#^(\.\./)+#', '', $settings['reward_voucher_image']), '/'));
+                    ?>
+                        <img class="image-preview" src="<?php echo e($bdayVchSrc); ?>" loading="lazy" decoding="async" alt="Voucher Image">
                     <?php endif; ?>
                 </div>
             </div>
@@ -1133,28 +1143,36 @@ var instructionsQuill = null;
 var termsQuill = null;
 var claimMessageQuill = null;
 
-if (document.getElementById('instructions-editor')) {
-    instructionsQuill = new Quill('#instructions-editor', {
-        theme: 'snow',
-        placeholder: 'How to redeem the reward...',
-        modules: { toolbar: quillToolbarOptions }
-    });
-}
+function initBirthdayQuillEditors() {
+    if (typeof Quill === 'undefined') return;
+    if (!instructionsQuill && document.getElementById('instructions-editor')) {
+        instructionsQuill = new Quill('#instructions-editor', {
+            theme: 'snow',
+            placeholder: 'How to redeem the reward...',
+            modules: { toolbar: quillToolbarOptions }
+        });
+    }
 
-if (document.getElementById('terms-editor')) {
-    termsQuill = new Quill('#terms-editor', {
-        theme: 'snow',
-        placeholder: 'Terms and conditions...',
-        modules: { toolbar: quillToolbarOptions }
-    });
-}
+    if (!termsQuill && document.getElementById('terms-editor')) {
+        termsQuill = new Quill('#terms-editor', {
+            theme: 'snow',
+            placeholder: 'Terms and conditions...',
+            modules: { toolbar: quillToolbarOptions }
+        });
+    }
 
-if (document.getElementById('claim_message-editor')) {
-    claimMessageQuill = new Quill('#claim_message-editor', {
-        theme: 'snow',
-        placeholder: 'Shown after the student claims the reward...',
-        modules: { toolbar: quillToolbarOptions }
-    });
+    if (!claimMessageQuill && document.getElementById('claim_message-editor')) {
+        claimMessageQuill = new Quill('#claim_message-editor', {
+            theme: 'snow',
+            placeholder: 'Shown after the student claims the reward...',
+            modules: { toolbar: quillToolbarOptions }
+        });
+    }
+}
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initBirthdayQuillEditors);
+} else {
+    initBirthdayQuillEditors();
 }
 
 // Synchronize Quill editor contents into hidden inputs on form submit

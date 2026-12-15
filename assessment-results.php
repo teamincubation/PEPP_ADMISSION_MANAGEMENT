@@ -936,10 +936,25 @@ if (isset($_GET['action']) || (isset($_POST['action']) && !empty($_SERVER['HTTP_
             ");
             $stmt->execute([$email]);
             $results = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            $ranks_by_batch = [];
+            if (!empty($results)) {
+                $batch_ids = array_values(array_unique(array_map('intval', array_column($results, 'batch_id'))));
+                $batch_ids = array_values(array_filter($batch_ids, fn($id) => $id > 0));
+                if (!empty($batch_ids)) {
+                    $b_ph = implode(',', array_fill(0, count($batch_ids), '?'));
+                    $br = $pdo->prepare("SELECT batch_id, student_email, score, attendance_status FROM assessment_results WHERE batch_id IN ($b_ph)");
+                    $br->execute($batch_ids);
+                    $rows_by_batch = [];
+                    while ($brow = $br->fetch(PDO::FETCH_ASSOC)) {
+                        $rows_by_batch[(int)$brow['batch_id']][] = $brow;
+                    }
+                    foreach ($rows_by_batch as $bid => $brows) {
+                        $ranks_by_batch[$bid] = compute_competition_ranks($brows);
+                    }
+                }
+            }
             foreach ($results as &$r) {
-                $br = $pdo->prepare("SELECT student_email, score, attendance_status FROM assessment_results WHERE batch_id = ?");
-                $br->execute([$r['batch_id']]);
-                $ranks = compute_competition_ranks($br->fetchAll(PDO::FETCH_ASSOC));
+                $ranks = $ranks_by_batch[(int)($r['batch_id'] ?? 0)] ?? [];
                 $r['rank'] = $ranks[$r['student_email']] ?? null;
                 $r['total_ranked'] = count($ranks);
                 if ($r['score']!==null && $r['total_score']!==null && $r['total_score']>0) { $r['percentage'] = round(($r['score']/$r['total_score'])*100,2); }
@@ -1263,7 +1278,7 @@ include 'includes/admin_nav.php';
 <?php include 'includes/admin_footer.php'; ?>
 
 <!-- SheetJS for XLSX support (same CDN already used by student-study-reports.php) -->
-<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 
 <script>
 const CSRF = '<?php echo csrf_token(); ?>';

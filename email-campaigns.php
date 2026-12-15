@@ -247,7 +247,7 @@ if (isset($_GET['action']) && $_GET['action'] === 'process_queue') {
             // Sleep for 1 second after a successful send to throttle delivery
             sleep(1);
         } else {
-            $pdo->prepare("UPDATE email_queue SET status = 'failed', error_message = 'Failed to deliver via mail()' WHERE id = ?")->execute([$item['id']]);
+            $pdo->prepare("UPDATE email_queue SET status = 'failed', error_message = 'Failed to deliver via configured mailer' WHERE id = ?")->execute([$item['id']]);
             $failed++;
             // Sleep for 3 seconds on failure to let the SMTP connection cool down
             sleep(3);
@@ -1417,4 +1417,4 @@ window.addEventListener('DOMContentLoaded', function() {
     </div>
 </div>
 
-<?php include 'admin_footer.php'; ?>
+<?php include 'includes/admin_footer.php'; ?>

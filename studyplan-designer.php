@@ -343,6 +343,61 @@ $extra_head = '
         border-bottom: none;
         padding-bottom: 0;
     }
+    .preview-phone-frame .activity-item.has-resource-link {
+        cursor: pointer;
+        border-radius: 8px;
+        padding: 8px 8px;
+        margin: 0 -4px;
+        transition: background 0.18s ease, transform 0.12s ease;
+    }
+    .preview-phone-frame .activity-item.has-resource-link:hover {
+        background: var(--accent-soft);
+    }
+    .preview-phone-frame .activity-item.has-resource-link:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+    }
+    .preview-resource-title-link {
+        color: var(--text-main);
+        text-decoration: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        transition: color 0.15s ease;
+    }
+    .preview-resource-title-link:hover,
+    .preview-phone-frame .activity-item.has-resource-link:hover .preview-resource-title-link {
+        color: var(--accent);
+        text-decoration: underline;
+    }
+    .preview-resource-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 3px;
+        background: var(--accent-soft);
+        color: var(--accent);
+        border: 1px solid transparent;
+        border-radius: 6px;
+        padding: 3px 6px;
+        font-size: 0.68rem;
+        font-weight: 700;
+        text-decoration: none;
+        cursor: pointer;
+        flex-shrink: 0;
+        transition: all 0.15s ease;
+        line-height: 1;
+    }
+    .preview-resource-btn:hover {
+        background: var(--accent);
+        color: #ffffff;
+        transform: translateY(-1px);
+        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
+    }
+    .preview-resource-btn:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+    }
 
     /* ── CUSTOM THEME STYLES (PREVIEW & STUDENT SIDE) ── */
     .theme-default {
@@ -1027,7 +1082,8 @@ include 'includes/admin_nav.php';
 
             <div class="field">
                 <label>Resource Links / URLs</label>
-                <input type="text" id="act-resources" placeholder="e.g. https://pepplearning.in/materials/pdf1">
+                <input type="text" id="act-resources" placeholder="e.g. https://courses.pepplearning.com/learn/home/CUET-PG-Psyc" autocomplete="off" spellcheck="false">
+                <div id="act-resources-feedback" style="margin-top:6px; min-height:18px; font-size:0.78rem; display:flex; align-items:center; gap:6px;"></div>
             </div>
         </div>
         <div class="modal-foot">
@@ -1300,6 +1356,9 @@ include 'includes/admin_nav.php';
             m.classList.remove('open');
             m.style.display = 'none';
         }
+        if (id === 'activity-modal') {
+            handleActivityModalClose();
+        }
     }
 
     var studyPlanId = <?php echo $plan_id; ?>;
@@ -1312,6 +1371,207 @@ include 'includes/admin_nav.php';
     var activities = <?php echo $activities_json; ?>;
     var predefinedTypes = <?php echo json_encode($all_types); ?>;
     var allChapters = <?php echo json_encode($preset_chapters); ?>;
+
+    /* ── REAL-TIME RESOURCE URL VALIDATION & LIVE PREVIEW STATE ── */
+    var modalOriginalActivityState = null;
+    var modalActiveEditIndex = -1;
+    var modalDraftActivity = null;
+
+    function sanitizeAndValidateUrl(rawUrl) {
+        if (!rawUrl || typeof rawUrl !== 'string') {
+            return { valid: false, empty: true, url: '', error: '' };
+        }
+        var trimmed = rawUrl.trim();
+        if (!trimmed) {
+            return { valid: false, empty: true, url: '', error: '' };
+        }
+
+        // Check for dangerous / executable schemes
+        var schemeMatch = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
+        if (schemeMatch) {
+            var scheme = schemeMatch[1].toLowerCase();
+            if (scheme !== 'http' && scheme !== 'https') {
+                return {
+                    valid: false,
+                    empty: false,
+                    url: '',
+                    error: 'Unsafe scheme "' + scheme + ':". Only http:// and https:// URLs are allowed.'
+                };
+            }
+        } else {
+            return {
+                valid: false,
+                empty: false,
+                url: '',
+                error: 'URL must start with https:// or http://'
+            };
+        }
+
+        if (/[<>"'`\\]/.test(trimmed)) {
+            return {
+                valid: false,
+                empty: false,
+                url: '',
+                error: 'URL contains invalid characters.'
+            };
+        }
+
+        try {
+            var parsed = new URL(trimmed);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+                return {
+                    valid: false,
+                    empty: false,
+                    url: '',
+                    error: 'Only http and https protocols are supported.'
+                };
+            }
+            if (!parsed.hostname || (parsed.hostname.indexOf('.') === -1 && parsed.hostname !== 'localhost')) {
+                return {
+                    valid: false,
+                    empty: false,
+                    url: '',
+                    error: 'Invalid domain name in URL.'
+                };
+            }
+            return {
+                valid: true,
+                empty: false,
+                url: trimmed,
+                error: ''
+            };
+        } catch (e) {
+            return {
+                valid: false,
+                empty: false,
+                url: '',
+                error: 'Invalid URL format.'
+            };
+        }
+    }
+
+    function parseResourceLinks(raw) {
+        if (!raw || typeof raw !== 'string') {
+            return { validUrls: [], invalidUrls: [], isEmpty: true };
+        }
+        var trimmed = raw.trim();
+        if (!trimmed) {
+            return { validUrls: [], invalidUrls: [], isEmpty: true };
+        }
+
+        var parts = trimmed.split(/[\r\n,;]+/);
+        var validUrls = [];
+        var invalidUrls = [];
+
+        parts.forEach(function(part) {
+            var p = part.trim();
+            if (p) {
+                var res = sanitizeAndValidateUrl(p);
+                if (res.valid) {
+                    validUrls.push(res.url);
+                } else {
+                    invalidUrls.push({ url: p, error: res.error });
+                }
+            }
+        });
+
+        return {
+            validUrls: validUrls,
+            invalidUrls: invalidUrls,
+            isEmpty: (validUrls.length === 0 && invalidUrls.length === 0)
+        };
+    }
+
+    function updateResourceUrlFeedback(rawVal) {
+        var fb = document.getElementById('act-resources-feedback');
+        if (!fb) return;
+        if (!rawVal || !rawVal.trim()) {
+            fb.innerHTML = '<span style="color:var(--text-muted); font-size:0.75rem;"><i class="fas fa-circle-info"></i> Enter a valid http:// or https:// URL to preview and test.</span>';
+            return;
+        }
+        var parsed = parseResourceLinks(rawVal);
+        if (parsed.invalidUrls.length > 0 && parsed.validUrls.length === 0) {
+            var err = parsed.invalidUrls[0];
+            fb.innerHTML = '<span style="color:#ef4444; font-weight:600; display:inline-flex; align-items:center; gap:5px;"><i class="fas fa-circle-exclamation"></i> ' + escapeHtml(err.error || 'Invalid URL') + '</span>';
+        } else if (parsed.validUrls.length > 0) {
+            var validCount = parsed.validUrls.length;
+            var linksHtml = '';
+            if (validCount === 1) {
+                linksHtml = '<span style="color:#10b981; font-weight:600; display:inline-flex; align-items:center; gap:6px;"><i class="fas fa-circle-check"></i> Valid URL &bull; <a href="' + escapeHtml(parsed.validUrls[0]) + '" target="_blank" rel="noopener noreferrer" style="color:var(--accent, #2563eb); text-decoration:underline; font-weight:700; display:inline-flex; align-items:center; gap:3px;">Test Link <i class="fas fa-arrow-up-right-from-square" style="font-size:0.68rem;"></i></a></span>';
+            } else {
+                var btnList = parsed.validUrls.map(function(u, idx) {
+                    return '<a href="' + escapeHtml(u) + '" target="_blank" rel="noopener noreferrer" style="color:var(--accent, #2563eb); text-decoration:underline; font-weight:700; display:inline-flex; align-items:center; gap:2px;">Link ' + (idx + 1) + ' <i class="fas fa-arrow-up-right-from-square" style="font-size:0.65rem;"></i></a>';
+                }).join(' &bull; ');
+                linksHtml = '<span style="color:#10b981; font-weight:600; display:inline-flex; align-items:center; gap:6px;"><i class="fas fa-circle-check"></i> ' + validCount + ' Valid URLs &bull; ' + btnList + '</span>';
+            }
+            if (parsed.invalidUrls.length > 0) {
+                linksHtml += ' <span style="color:#f59e0b; font-size:0.72rem; margin-left:6px;"><i class="fas fa-triangle-exclamation"></i> (' + parsed.invalidUrls.length + ' invalid skipped)</span>';
+            }
+            fb.innerHTML = linksHtml;
+        }
+    }
+
+    function handlePreviewResourceClick(evt, el) {
+        if (evt.target.closest('a')) {
+            return;
+        }
+        var url = el.getAttribute('data-resource-url');
+        if (url) {
+            evt.preventDefault();
+            evt.stopPropagation();
+            window.open(url, '_blank', 'noopener,noreferrer');
+        }
+    }
+
+    function handleModalFieldChange() {
+        var editIdx = parseInt(document.getElementById('act-edit-index').value);
+        var resVal = document.getElementById('act-resources').value;
+        updateResourceUrlFeedback(resVal);
+
+        if (editIdx >= 0 && activities[editIdx]) {
+            activities[editIdx].activity_title = document.getElementById('act-title').value;
+            activities[editIdx].activity_type = document.getElementById('act-type').value;
+            activities[editIdx].chapter = document.getElementById('act-chapter').value;
+            activities[editIdx].topic = document.getElementById('act-topic').value;
+            activities[editIdx].faculty = document.getElementById('act-faculty').value;
+            activities[editIdx].estimated_duration = parseInt(document.getElementById('act-duration').value) || 60;
+            activities[editIdx].difficulty_level = document.getElementById('act-difficulty').value;
+            activities[editIdx].resource_links = resVal;
+            updateLivePreview();
+        } else if (modalDraftActivity) {
+            modalDraftActivity.activity_title = document.getElementById('act-title').value;
+            modalDraftActivity.activity_type = document.getElementById('act-type').value;
+            modalDraftActivity.chapter = document.getElementById('act-chapter').value;
+            modalDraftActivity.topic = document.getElementById('act-topic').value;
+            modalDraftActivity.faculty = document.getElementById('act-faculty').value;
+            modalDraftActivity.estimated_duration = parseInt(document.getElementById('act-duration').value) || 60;
+            modalDraftActivity.difficulty_level = document.getElementById('act-difficulty').value;
+            modalDraftActivity.resource_links = resVal;
+            updateLivePreview();
+        }
+    }
+
+    function handleActivityModalClose() {
+        if (modalOriginalActivityState && modalActiveEditIndex >= 0 && activities[modalActiveEditIndex]) {
+            activities[modalActiveEditIndex] = JSON.parse(JSON.stringify(modalOriginalActivityState));
+        }
+        modalOriginalActivityState = null;
+        modalActiveEditIndex = -1;
+        modalDraftActivity = null;
+        updateLivePreview();
+        renderActivitiesList();
+    }
+
+    function addCustomActivityField() {
+        if (isReadOnlyMode) {
+            alert('This Study Plan is locked in Read-Only mode.');
+            return;
+        }
+        var firstList = document.querySelector('.activities-list');
+        var targetDate = firstList ? firstList.getAttribute('data-date') : (document.getElementById('plan-start').value || '2000-01-01');
+        var targetDay = firstList ? parseInt(firstList.getAttribute('data-day')) || 1 : 1;
+        addActivityToDate(targetDate, targetDay);
+    }
     var courseNameToIdMap = {
         <?php foreach ($courses as $c): ?>
             <?php echo json_encode($c['course_name']); ?>: <?php echo $c['id']; ?>,
@@ -1443,6 +1703,23 @@ include 'includes/admin_nav.php';
                 markUnsavedChanges();
                 populateChapterDatalist();
             });
+        });
+
+        // Real-time live preview & validation listeners for activity modal
+        var actResInput = document.getElementById('act-resources');
+        if (actResInput) {
+            actResInput.addEventListener('input', handleModalFieldChange);
+            actResInput.addEventListener('change', handleModalFieldChange);
+            actResInput.addEventListener('paste', function() {
+                setTimeout(handleModalFieldChange, 20);
+            });
+        }
+        ['act-title', 'act-type', 'act-chapter', 'act-topic', 'act-faculty', 'act-duration', 'act-difficulty'].forEach(function(fId) {
+            var el = document.getElementById(fId);
+            if (el) {
+                el.addEventListener('input', handleModalFieldChange);
+                el.addEventListener('change', handleModalFieldChange);
+            }
         });
     });
 
@@ -2057,10 +2334,14 @@ include 'includes/admin_nav.php';
     }
 
     function addActivityToDate(dateStr, dayNum) {
+        modalOriginalActivityState = null;
+        modalActiveEditIndex = -1;
+
         document.getElementById('act-edit-index').value = "-1";
         document.getElementById('act-edit-date').value = dateStr;
 
         document.getElementById('act-title').value = 'Read Study Material';
+        document.getElementById('act-type').value = 'Read Material';
         document.getElementById('act-chapter').value = '';
         document.getElementById('act-topic').value = '';
         document.getElementById('act-faculty').value = '';
@@ -2068,12 +2349,34 @@ include 'includes/admin_nav.php';
         document.getElementById('act-difficulty').value = 'medium';
         document.getElementById('act-resources').value = '';
 
+        modalDraftActivity = {
+            client_key: 'draft_new_' + Date.now(),
+            activity_date: dateStr,
+            day_number: dayNum,
+            sort_order: 999999,
+            activity_title: 'Read Study Material',
+            activity_type: 'Read Material',
+            chapter: '',
+            topic: '',
+            faculty: '',
+            estimated_duration: 60,
+            difficulty_level: 'medium',
+            resource_links: '',
+            is_draft_preview: true
+        };
+
+        updateResourceUrlFeedback('');
         openModal('activity-modal');
+        updateLivePreview();
     }
 
     function editActivityRow(index) {
         var act = activities[index];
         if (!act) return;
+
+        modalOriginalActivityState = JSON.parse(JSON.stringify(act));
+        modalActiveEditIndex = index;
+        modalDraftActivity = null;
 
         document.getElementById('act-edit-index').value = index;
         document.getElementById('act-edit-date').value = act.activity_date || '';
@@ -2087,6 +2390,7 @@ include 'includes/admin_nav.php';
         document.getElementById('act-difficulty').value = act.difficulty_level || 'medium';
         document.getElementById('act-resources').value = act.resource_links || '';
 
+        updateResourceUrlFeedback(act.resource_links || '');
         openModal('activity-modal');
     }
 
@@ -2094,6 +2398,22 @@ include 'includes/admin_nav.php';
         var index = parseInt(document.getElementById('act-edit-index').value);
         var dateStr = document.getElementById('act-edit-date').value;
         var isDateWise = document.getElementById('type-date-wise').checked;
+
+        var rawRes = document.getElementById('act-resources').value.trim();
+        if (rawRes) {
+            var parsed = parseResourceLinks(rawRes);
+            if (parsed.invalidUrls.length > 0 && parsed.validUrls.length === 0) {
+                var firstErr = parsed.invalidUrls[0];
+                alert('Invalid Resource URL:\n' + firstErr.error + '\n\nPlease provide a valid http:// or https:// URL.');
+                document.getElementById('act-resources').focus();
+                return;
+            }
+        }
+
+        // Commit: clear rollback original state and draft
+        modalOriginalActivityState = null;
+        modalActiveEditIndex = -1;
+        modalDraftActivity = null;
 
         if (index >= 0 && activities[index]) {
             // EDIT EXISTING: Strictly preserve database ID, permanent UID, client_key, day_number, and sort_order!
@@ -2108,6 +2428,7 @@ include 'includes/admin_nav.php';
             existing.estimated_duration = parseInt(document.getElementById('act-duration').value) || 60;
             existing.difficulty_level = document.getElementById('act-difficulty').value;
             existing.resource_links = document.getElementById('act-resources').value;
+            delete existing.is_draft_preview;
 
             // If administrator intentionally changed the date in the edit modal:
             if (dateStr && dateStr !== oldDate) {
@@ -2807,14 +3128,20 @@ include 'includes/admin_nav.php';
                     '</div>';
         }
 
-        if (activities.length === 0) {
+        var allItemsToPreview = activities.slice();
+        if (modalDraftActivity && modalDraftActivity.activity_date) {
+            allItemsToPreview.push(modalDraftActivity);
+        }
+
+        if (allItemsToPreview.length === 0) {
             html += '<div style="text-align:center; padding:3rem 0; color:var(--text-muted); font-size:0.85rem;"><i class="fas fa-calendar-day" style="font-size:2rem; margin-bottom:6px; display:block;"></i>No schedules added yet. Use designer panel to populate items.</div>';
         } else {
             // Group by date
             var grouped = {};
-            activities.forEach(function(act) {
-                if (!grouped[act.activity_date]) grouped[act.activity_date] = [];
-                grouped[act.activity_date].push(act);
+            allItemsToPreview.forEach(function(act) {
+                var dKey = act.activity_date || 'Undated';
+                if (!grouped[dKey]) grouped[dKey] = [];
+                grouped[dKey].push(act);
             });
 
             var isDateWise = document.getElementById('type-date-wise').checked;
@@ -2849,17 +3176,67 @@ include 'includes/admin_nav.php';
 
                 items.forEach(function(it) {
                     var conf = predefinedTypes[it.activity_type] || {icon: 'fa-book-open', color: '#64748b'};
-                    html += '<div class="activity-item" style="display:flex; align-items:center; justify-content:space-between; gap:10px; border-bottom:1px solid var(--border); padding:8px 0;">' +
-                                '<div style="display:flex; align-items:center; gap:8px; flex:1;">' +
+                    var resParsed = parseResourceLinks(it.resource_links);
+                    var hasValidLinks = resParsed.validUrls.length > 0;
+                    var hasInvalidOnly = !hasValidLinks && resParsed.invalidUrls.length > 0;
+
+                    var itemClasses = 'activity-item';
+                    var itemAttrs = '';
+                    var titleHtml = '';
+                    var actionButtonsHtml = '';
+
+                    if (hasValidLinks) {
+                        itemClasses += ' has-resource-link';
+                        var primaryUrl = resParsed.validUrls[0];
+                        itemAttrs = ' data-resource-url="' + escapeHtml(primaryUrl) + '" role="link" tabindex="0" title="Click to open resource in new tab" onclick="handlePreviewResourceClick(event, this)" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){handlePreviewResourceClick(event, this);}"';
+
+                        // Clickable title with external link icon
+                        titleHtml = '<a href="' + escapeHtml(primaryUrl) + '" target="_blank" rel="noopener noreferrer" class="preview-resource-title-link" title="Open resource: ' + escapeHtml(primaryUrl) + '" onclick="event.stopPropagation();">' +
+                                        escapeHtml(it.activity_title || 'Study Task') +
+                                        '<i class="fas fa-arrow-up-right-from-square" style="font-size:0.65rem; margin-left:4px; opacity:0.85;"></i>' +
+                                    '</a>';
+
+                        // Dedicated action button(s) next to duration badge
+                        if (resParsed.validUrls.length === 1) {
+                            actionButtonsHtml = '<a href="' + escapeHtml(primaryUrl) + '" target="_blank" rel="noopener noreferrer" class="preview-resource-btn" title="Open resource: ' + escapeHtml(primaryUrl) + '" onclick="event.stopPropagation();">' +
+                                                    '<i class="fas fa-arrow-up-right-from-square"></i>' +
+                                                '</a>';
+                        } else {
+                            actionButtonsHtml = resParsed.validUrls.map(function(u, uIdx) {
+                                return '<a href="' + escapeHtml(u) + '" target="_blank" rel="noopener noreferrer" class="preview-resource-btn" title="Open Resource ' + (uIdx + 1) + ': ' + escapeHtml(u) + '" onclick="event.stopPropagation();">' +
+                                           '<i class="fas fa-arrow-up-right-from-square"></i> ' + (uIdx + 1) +
+                                       '</a>';
+                            }).join('');
+                        }
+                    } else {
+                        // Plain text title (original non-clickable rendering)
+                        titleHtml = '<div style="font-size:0.8rem; font-weight:700; color:var(--text-main);">' + escapeHtml(it.activity_title || 'Study Task') + '</div>';
+
+                        if (hasInvalidOnly) {
+                            titleHtml += '<div style="margin-top:2px;"><span class="badge" style="background:#fee2e2; color:#ef4444; font-size:0.62rem; padding:1px 5px; border-radius:3px; display:inline-flex; align-items:center; gap:3px;"><i class="fas fa-triangle-exclamation"></i> Invalid Resource URL</span></div>';
+                        }
+                    }
+
+                    var draftBadge = it.is_draft_preview ? '<span class="badge" style="background:#fef3c7; color:#b45309; font-size:0.62rem; padding:1px 5px; border-radius:3px; margin-left:6px; font-weight:700;">Unsaved Draft</span>' : '';
+
+                    html += '<div class="' + itemClasses + '"' + itemAttrs + ' style="display:flex; align-items:center; justify-content:space-between; gap:10px; border-bottom:1px solid var(--border); padding:8px 6px;">' +
+                                '<div style="display:flex; align-items:center; gap:8px; flex:1; min-width:0;">' +
                                     '<div style="background:' + conf.color + '; width:28px; height:28px; border-radius:50%; display:flex; align-items:center; justify-content:center; color:#fff; flex-shrink:0;">' +
                                         '<i class="fas ' + conf.icon + '" style="font-size:0.85rem;"></i>' +
                                     '</div>' +
-                                    '<div>' +
-                                        '<div style="font-size:0.8rem; font-weight:700; color:var(--text-main);">' + escapeHtml(it.activity_title || 'Study Task') + '</div>' +
-                                        '<div style="font-size:0.7rem; color:var(--text-muted);">' + escapeHtml(it.topic || it.subject || 'General') + ' · ' + escapeHtml(it.chapter || 'Academics') + '</div>' +
+                                    '<div style="min-width:0; flex:1;">' +
+                                        titleHtml +
+                                        '<div style="font-size:0.7rem; color:var(--text-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">' +
+                                            escapeHtml(it.topic || it.subject || 'General') + ' · ' + escapeHtml(it.chapter || 'Academics') +
+                                            (it.faculty ? ' · Fac: ' + escapeHtml(it.faculty) : '') +
+                                            draftBadge +
+                                        '</div>' +
                                     '</div>' +
                                 '</div>' +
-                                '<span style="margin-left:auto; background:var(--accent-soft); border-radius:4px; font-size:0.65rem; font-weight:700; padding:2px 6px; color:var(--accent); flex-shrink:0;">' + (it.estimated_duration || 60) + 'm</span>' +
+                                '<div style="display:flex; align-items:center; gap:6px; flex-shrink:0; margin-left:auto;">' +
+                                    actionButtonsHtml +
+                                    '<span style="background:var(--accent-soft); border-radius:4px; font-size:0.65rem; font-weight:700; padding:2px 6px; color:var(--accent); flex-shrink:0;">' + (it.estimated_duration || 60) + 'm</span>' +
+                                '</div>' +
                             '</div>';
                 });
 

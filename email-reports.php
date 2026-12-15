@@ -56,18 +56,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'retry
             if ($item) {
                 require_once 'includes/mailer.php';
 
-                $attachments = [];
-                if (!empty($item['attachments'])) {
-                    $attachments = json_decode($item['attachments'], true) ?: [];
-                }
+                $attDecodeError = false;
+                $attachments = !empty($item['attachments'])
+                    ? pepp_deserialize_mail_attachments($item['attachments'], $attDecodeError)
+                    : [];
 
-                $sent = pepp_mail_dispatch($item['recipient'], $item['subject'] ?: 'PEPP Learning Notification', $item['body_html'] ?: nl2br(htmlspecialchars($item['body_text'])), $item['body_text'] ?: strip_tags($item['body_html']), $attachments);
+                if ($attDecodeError) {
+                    $sent = false;
+                    $decodeErrMsg = 'Malformed base64 attachment payload';
+                } else {
+                    $decodeErrMsg = '';
+                    $sent = pepp_mail_dispatch($item['recipient'], $item['subject'] ?: 'PEPP Learning Notification', $item['body_html'] ?: nl2br(htmlspecialchars($item['body_text'])), $item['body_text'] ?: strip_tags($item['body_html']), $attachments);
+                }
                 if ($sent) {
                     $pdo->prepare("UPDATE communication_queue SET status = 'sent', updated_at = NOW(), error_message = NULL WHERE id = ?")->execute([$log_id]);
                     log_admin_activity($pdo, $admin_username, 'email_resent', "Resent communication email #{$log_id} to {$item['recipient']}");
                     $success_message = "Communication email re-sent successfully to {$item['recipient']}.";
                 } else {
-                    $err = function_exists('pepp_mailer_get_last_error') ? pepp_mailer_get_last_error() : 'Manual resend failed';
+                    $err = $decodeErrMsg ?: (function_exists('pepp_mailer_get_last_error') ? pepp_mailer_get_last_error() : 'Manual resend failed');
                     $pdo->prepare("UPDATE communication_queue SET status = 'failed', error_message = ?, updated_at = NOW() WHERE id = ?")->execute([$err, $log_id]);
                     $error_message = "Failed to resend email to {$item['recipient']}: " . htmlspecialchars($err);
                 }
@@ -102,25 +108,18 @@ if ($date_range === 'today') {
 
 // ── UNIFIED QUERY BUILDING ──
 $sub_queries = [];
+$sub_queries_meta = [];
 
 // 1. Marketing Email Campaigns Queue
-$has_eq_table = false;
-try {
-    $has_eq_table = (bool)$pdo->query("SELECT 1 FROM email_queue LIMIT 1");
-} catch (Throwable $e) {
-    try {
-        $has_eq_table = (bool)$pdo->query("SHOW TABLES LIKE 'email_queue'")->fetchColumn();
-    } catch (Throwable $e2) {}
+$has_eq_table = function_exists('pepp_table_exists') ? pepp_table_exists($pdo, 'email_queue') : false;
+if (!$has_eq_table && !function_exists('pepp_table_exists')) {
+    try { $has_eq_table = (bool)$pdo->query("SELECT 1 FROM email_queue LIMIT 1"); } catch (Throwable $e) {}
 }
 
 if ($has_eq_table) {
-    $has_ec_table = false;
-    try {
-        $has_ec_table = (bool)$pdo->query("SELECT 1 FROM email_campaigns LIMIT 1");
-    } catch (Throwable $e) {
-        try {
-            $has_ec_table = (bool)$pdo->query("SHOW TABLES LIKE 'email_campaigns'")->fetchColumn();
-        } catch (Throwable $e2) {}
+    $has_ec_table = function_exists('pepp_table_exists') ? pepp_table_exists($pdo, 'email_campaigns') : false;
+    if (!$has_ec_table && !function_exists('pepp_table_exists')) {
+        try { $has_ec_table = (bool)$pdo->query("SELECT 1 FROM email_campaigns LIMIT 1"); } catch (Throwable $e) {}
     }
 
     if ($has_ec_table) {
@@ -138,6 +137,21 @@ if ($has_eq_table) {
                 CAST(COALESCE(eq.error_message, '') AS CHAR) as error_message,
                 COALESCE(eq.sent_at, eq.created_at) as dispatched_at,
                 eq.created_at,
+                CAST(COALESCE(ec.created_by, 'System') AS CHAR) as admin_username
+            FROM email_queue eq
+            LEFT JOIN email_campaigns ec ON eq.campaign_id = ec.id
+        ";
+        $sub_queries_meta[] = "
+            SELECT
+                eq.id as unique_id,
+                'email_campaigns' as module_type,
+                'Bulk Email Campaign' as module_label,
+                CAST(COALESCE(ec.subject, 'Marketing Campaign') AS CHAR) as campaign_title,
+                CAST(eq.recipient_email AS CHAR) as recipient_email,
+                CAST(COALESCE(eq.recipient_name, '') AS CHAR) as recipient_name,
+                CAST(eq.subject AS CHAR) as subject,
+                CAST(eq.status AS CHAR) as status,
+                COALESCE(eq.sent_at, eq.created_at) as dispatched_at,
                 CAST(COALESCE(ec.created_by, 'System') AS CHAR) as admin_username
             FROM email_queue eq
             LEFT JOIN email_campaigns ec ON eq.campaign_id = ec.id
@@ -160,17 +174,27 @@ if ($has_eq_table) {
                 'System' as admin_username
             FROM email_queue eq
         ";
+        $sub_queries_meta[] = "
+            SELECT
+                eq.id as unique_id,
+                'email_campaigns' as module_type,
+                'Bulk Email Campaign' as module_label,
+                'Marketing Campaign' as campaign_title,
+                CAST(eq.recipient_email AS CHAR) as recipient_email,
+                CAST(COALESCE(eq.recipient_name, '') AS CHAR) as recipient_name,
+                CAST(eq.subject AS CHAR) as subject,
+                CAST(eq.status AS CHAR) as status,
+                COALESCE(eq.sent_at, eq.created_at) as dispatched_at,
+                'System' as admin_username
+            FROM email_queue eq
+        ";
     }
 }
 
 // 2. Communication Engine Queue (channel = 'email')
-$has_comm_table = false;
-try {
-    $has_comm_table = (bool)$pdo->query("SELECT 1 FROM communication_queue LIMIT 1");
-} catch (Throwable $e) {
-    try {
-        $has_comm_table = (bool)$pdo->query("SHOW TABLES LIKE 'communication_queue'")->fetchColumn();
-    } catch (Throwable $e2) {}
+$has_comm_table = function_exists('pepp_table_exists') ? pepp_table_exists($pdo, 'communication_queue') : false;
+if (!$has_comm_table && !function_exists('pepp_table_exists')) {
+    try { $has_comm_table = (bool)$pdo->query("SELECT 1 FROM communication_queue LIMIT 1"); } catch (Throwable $e) {}
 }
 
 if ($has_comm_table) {
@@ -198,23 +222,40 @@ if ($has_comm_table) {
         FROM communication_queue cq
         WHERE cq.channel = 'email'
     ";
+    $sub_queries_meta[] = "
+        SELECT
+            cq.id as unique_id,
+            'communication_engine' as module_type,
+            CASE
+                WHEN cq.event_name = 'activity_log_export' THEN 'Activity Log Export'
+                WHEN cq.event_name = 'email_reports_export' THEN 'Email Reports Export'
+                WHEN cq.event_name IS NOT NULL AND cq.event_name != '' THEN cq.event_name
+                WHEN cq.template_name IS NOT NULL AND cq.template_name != '' THEN cq.template_name
+                ELSE 'Communication Engine'
+            END as module_label,
+            CAST(COALESCE(cq.template_name, cq.event_name, 'Direct Dispatch') AS CHAR) as campaign_title,
+            CAST(cq.recipient AS CHAR) as recipient_email,
+            CAST(COALESCE(cq.recipient_name, '') AS CHAR) as recipient_name,
+            CAST(COALESCE(cq.subject, 'Notification') AS CHAR) as subject,
+            CAST(cq.status AS CHAR) as status,
+            COALESCE(cq.updated_at, cq.created_at) as dispatched_at,
+            CAST(COALESCE(cq.sent_by, 'System') AS CHAR) as admin_username
+        FROM communication_queue cq
+        WHERE cq.channel = 'email'
+    ";
 }
 
 // 3. Invoice Email Dispatches
-$has_inv_table = false;
+$has_inv_table = function_exists('pepp_table_exists') ? pepp_table_exists($pdo, 'invoices') : false;
 $has_inv_col = false;
-try {
-    $has_inv_table = (bool)$pdo->query("SELECT 1 FROM invoices LIMIT 1");
-    if ($has_inv_table) {
-        $has_inv_col = (bool)$pdo->query("SELECT email_status FROM invoices LIMIT 1");
-    }
-} catch (Throwable $e) {
+if ($has_inv_table) {
     try {
-        $has_inv_table = (bool)$pdo->query("SHOW TABLES LIKE 'invoices'")->fetchColumn();
-        if ($has_inv_table) {
+        $has_inv_col = (bool)$pdo->query("SELECT email_status FROM invoices LIMIT 1");
+    } catch (Throwable $e) {
+        try {
             $has_inv_col = (bool)$pdo->query("SHOW COLUMNS FROM invoices LIKE 'email_status'")->fetch();
-        }
-    } catch (Throwable $e2) {}
+        } catch (Throwable $e2) {}
+    }
 }
 
 if ($has_inv_table && $has_inv_col) {
@@ -236,52 +277,71 @@ if ($has_inv_table && $has_inv_col) {
         FROM invoices inv
         WHERE inv.email_status IS NOT NULL AND inv.email_status != ''
     ";
+    $sub_queries_meta[] = "
+        SELECT
+            inv.id as unique_id,
+            'invoices' as module_type,
+            'Invoices & Billing' as module_label,
+            CAST(CONCAT('Invoice #', COALESCE(inv.invoice_no, inv.id)) AS CHAR) as campaign_title,
+            CAST(inv.email AS CHAR) as recipient_email,
+            CAST(COALESCE(inv.student_name, '') AS CHAR) as recipient_name,
+            CAST(CONCAT('Invoice #', COALESCE(inv.invoice_no, inv.id), ' - PEPP Learning') AS CHAR) as subject,
+            CAST(CASE WHEN inv.email_status = 'sent' THEN 'sent' WHEN inv.email_status = 'failed' THEN 'failed' ELSE 'pending' END AS CHAR) as status,
+            COALESCE(inv.paid_date, inv.created_at) as dispatched_at,
+            CAST(COALESCE(inv.generated_by, 'System') AS CHAR) as admin_username
+        FROM invoices inv
+        WHERE inv.email_status IS NOT NULL AND inv.email_status != ''
+    ";
 }
 
-if (!empty($sub_queries)) {
-    $unified_sql = "SELECT * FROM (" . implode(" UNION ALL ", $sub_queries) . ") AS aggregated_emails WHERE 1=1";
-} else {
-    $unified_sql = "SELECT 1 as unique_id, 'none' as module_type, 'System' as module_label, 'None' as campaign_title, '' as recipient_email, '' as recipient_name, '' as subject, '' as body_preview, 'none' as status, '' as error_message, NOW() as dispatched_at, NOW() as created_at, 'System' as admin_username WHERE 1=0";
-}
+$where_filter_sql = " WHERE 1=1";
 $params = [];
 
 if ($filter_module !== '') {
-    $unified_sql .= " AND module_type = ?";
+    $where_filter_sql .= " AND module_type = ?";
     $params[] = $filter_module;
 }
 
 if ($filter_status !== '') {
     if ($filter_status === 'sent') {
-        $unified_sql .= " AND status IN ('sent', 'delivered', 'read')";
+        $where_filter_sql .= " AND status IN ('sent', 'delivered', 'read')";
     } elseif ($filter_status === 'pending') {
-        $unified_sql .= " AND status IN ('pending', 'queued', 'scheduled', 'processing', 'retrying')";
+        $where_filter_sql .= " AND status IN ('pending', 'queued', 'scheduled', 'processing', 'retrying')";
     } elseif ($filter_status === 'failed') {
-        $unified_sql .= " AND status IN ('failed', 'cancelled')";
+        $where_filter_sql .= " AND status IN ('failed', 'cancelled')";
     } else {
-        $unified_sql .= " AND status = ?";
+        $where_filter_sql .= " AND status = ?";
         $params[] = $filter_status;
     }
 }
 
 if ($filter_admin !== '') {
-    $unified_sql .= " AND admin_username = ?";
+    $where_filter_sql .= " AND admin_username = ?";
     $params[] = $filter_admin;
 }
 
 if ($start_date !== '') {
-    $unified_sql .= " AND DATE(dispatched_at) >= ?";
-    $params[] = $start_date;
+    $where_filter_sql .= " AND dispatched_at >= ?";
+    $params[] = $start_date . ' 00:00:00';
 }
 
 if ($end_date !== '') {
-    $unified_sql .= " AND DATE(dispatched_at) <= ?";
-    $params[] = $end_date;
+    $where_filter_sql .= " AND dispatched_at <= ?";
+    $params[] = $end_date . ' 23:59:59';
 }
 
 if ($filter_search !== '') {
-    $unified_sql .= " AND (recipient_email LIKE ? OR recipient_name LIKE ? OR subject LIKE ? OR campaign_title LIKE ?)";
+    $where_filter_sql .= " AND (recipient_email LIKE ? OR recipient_name LIKE ? OR subject LIKE ? OR campaign_title LIKE ?)";
     $term = '%' . $filter_search . '%';
     $params[] = $term; $params[] = $term; $params[] = $term; $params[] = $term;
+}
+
+if (!empty($sub_queries)) {
+    $unified_sql = "SELECT * FROM (" . implode(" UNION ALL ", $sub_queries) . ") AS aggregated_emails" . $where_filter_sql;
+    $unified_meta_sql = "SELECT * FROM (" . implode(" UNION ALL ", $sub_queries_meta) . ") AS aggregated_emails_meta" . $where_filter_sql;
+} else {
+    $unified_sql = "SELECT 1 as unique_id, 'none' as module_type, 'System' as module_label, 'None' as campaign_title, '' as recipient_email, '' as recipient_name, '' as subject, '' as body_preview, 'none' as status, '' as error_message, NOW() as dispatched_at, NOW() as created_at, 'System' as admin_username WHERE 1=0";
+    $unified_meta_sql = "SELECT 1 as unique_id, 'none' as module_type, 'System' as module_label, 'None' as campaign_title, '' as recipient_email, '' as recipient_name, '' as subject, 'none' as status, NOW() as dispatched_at, 'System' as admin_username WHERE 1=0";
 }
 
 // Handle CSV Export Request
@@ -347,8 +407,8 @@ if (isset($_GET['export']) && $_GET['export'] === 'csv') {
         $html .= '<p><small>If the button above does not work, copy and paste the following link into your browser:<br>' . htmlspecialchars($downloadUrl) . '</small></p>';
 
         require_once __DIR__ . '/includes/mail_queue.php';
-        pepp_enqueue_mail('incubation.ngo@gmail.com', $subject, $html, '', [], 'noreply@pepplearning.in', 'PEPP Learning', 10, 'email_reports_export', $admin_username);
-        pepp_enqueue_mail('office@pepplearning.com', $subject, $html, '', [], 'noreply@pepplearning.in', 'PEPP Learning', 10, 'email_reports_export', $admin_username);
+        pepp_enqueue_mail('incubation.ngo@gmail.com', $subject, $html, '', [], pepp_mail_from_address(), pepp_mail_from_name(), 10, 'email_reports_export', $admin_username);
+        pepp_enqueue_mail('office@pepplearning.com', $subject, $html, '', [], pepp_mail_from_address(), pepp_mail_from_name(), 10, 'email_reports_export', $admin_username);
 
         $_SESSION['success_message'] = 'Export generated and queued for delivery to the configured administrators.';
     } else {
@@ -362,21 +422,25 @@ if (isset($_GET['export']) && $_GET['export'] === 'csv') {
     exit();
 }
 
-// KPI Statistics Metrics
+// KPI Statistics Metrics (aggregated in SQL without hydrating LONGTEXT email bodies)
 $total_all = 0; $sent_count = 0; $failed_count = 0; $pending_count = 0;
 try {
-    $stmt_kpi = $pdo->prepare($unified_sql);
-    $stmt_kpi->execute($params);
-    $all_records = $stmt_kpi->fetchAll(PDO::FETCH_ASSOC);
-    $total_all = count($all_records);
-    foreach ($all_records as $rec) {
-        $st = strtolower($rec['status']);
-        if (in_array($st, ['sent', 'delivered', 'read'])) {
-            $sent_count++;
-        } elseif (in_array($st, ['failed', 'cancelled'])) {
-            $failed_count++;
-        } else {
-            $pending_count++;
+    if (!empty($sub_queries_meta)) {
+        $kpi_sql = "
+            SELECT
+                COUNT(*) AS total_all,
+                COALESCE(SUM(CASE WHEN LOWER(status) IN ('sent', 'delivered', 'read') THEN 1 ELSE 0 END), 0) AS sent_count,
+                COALESCE(SUM(CASE WHEN LOWER(status) IN ('failed', 'cancelled') THEN 1 ELSE 0 END), 0) AS failed_count
+            FROM ({$unified_meta_sql}) AS kpi_agg
+        ";
+        $stmt_kpi = $pdo->prepare($kpi_sql);
+        $stmt_kpi->execute($params);
+        $kpi_row = $stmt_kpi->fetch(PDO::FETCH_ASSOC);
+        if ($kpi_row) {
+            $total_all     = (int)($kpi_row['total_all'] ?? 0);
+            $sent_count    = (int)($kpi_row['sent_count'] ?? 0);
+            $failed_count  = (int)($kpi_row['failed_count'] ?? 0);
+            $pending_count = max(0, $total_all - $sent_count - $failed_count);
         }
     }
 } catch (Throwable $ex) {

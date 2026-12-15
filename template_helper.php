@@ -2,8 +2,7 @@
 /**
  * PEPP Learning — invoice confirmation email.
  * Sends a branded HTML confirmation with the PDF invoice attached,
- * from payments@pepplearning.com (no-reply).
- * Pure PHP mail() with a hand-built multipart MIME message — no libraries.
+ * using the centralized PEPP Learning <admin@pepponline.in> SMTP configuration.
  */
 function send_invoice_email(array $inv, $pdfBytes) {
     $to = $inv['email'];
@@ -100,5 +99,5 @@ function send_invoice_email(array $inv, $pdfBytes) {
     ];
 
     require_once __DIR__ . '/includes/mailer.php';
-    return pepp_mail($to, $subject, $html, $text, $attachments, 'noreply@pepplearning.in', 'PEPP Learning Payments');
+    return pepp_mail($to, $subject, $html, $text, $attachments, pepp_mail_from_address(), pepp_mail_from_name());
 }

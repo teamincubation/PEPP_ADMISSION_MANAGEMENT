@@ -13,29 +13,298 @@ if (!isset($active_page)) $active_page = '';
 if (!isset($page_title))  $page_title  = 'PEPP Learning Admin';
 if (!isset($page_sub))    $page_sub    = '';
 
-// Live badge counts for the sidebar (cheap, indexed queries)
-$nav_pending_approvals = 0;
-$nav_due_leads = 0;
-try {
-    if (function_exists('can_access') && can_access('leads')) {
-        $__lc = $pdo->query("SHOW TABLES LIKE 'leads'")->fetchColumn();
-        if ($__lc) {
-            $stmt = $pdo->query("SELECT COUNT(*) FROM leads WHERE next_followup_date IS NOT NULL AND next_followup_date <= CURDATE() AND status NOT IN ('converted','rejected','not_interested')");
-            $nav_due_leads = (int)$stmt->fetchColumn();
+// Background Reminders & Campaigns helper: runs asynchronously via api/lazy-cron.php with a 30s cooldown.
+if (!function_exists('pepp_run_lazy_background_tasks')) {
+    function pepp_run_lazy_background_tasks(PDO $pdo): bool {
+        try {
+            $nav_lazy_now = time();
+            $cooldown = 30; // 30 seconds cooldown between lazy background triggers
+
+            // Fetch last check timestamp from admin_settings
+            $stmtLazy = $pdo->prepare("SELECT setting_value FROM admin_settings WHERE setting_name = 'whatsapp_last_lazy_trigger' LIMIT 1");
+            $stmtLazy->execute();
+            $lastLazyTime = (int)$stmtLazy->fetchColumn();
+
+            if (($nav_lazy_now - $lastLazyTime) < $cooldown) {
+                return false;
+            }
+
+            // Atomically update check timestamp
+            $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+            if ($driver === 'mysql') {
+                $pdo->prepare("INSERT INTO admin_settings (setting_name, setting_value, updated_at) VALUES ('whatsapp_last_lazy_trigger', ?, NOW()) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), updated_at = NOW()")->execute([(string)$nav_lazy_now]);
+            } else {
+                $pdo->prepare("INSERT OR REPLACE INTO admin_settings (setting_name, setting_value, updated_at) VALUES ('whatsapp_last_lazy_trigger', ?, datetime('now'))")->execute([(string)$nav_lazy_now]);
+            }
+            if (function_exists('pepp_set_admin_setting_cache')) {
+                pepp_set_admin_setting_cache($pdo, 'whatsapp_last_lazy_trigger', (string)$nav_lazy_now);
+            }
+
+            // Automatic session reminders (12h / 4h / 10m / start)
+            if (file_exists(__DIR__ . '/session_cron.php')) {
+                require_once __DIR__ . '/session_cron.php';
+                try {
+                    if (function_exists('sessions_dispatch_due')) sessions_dispatch_due($pdo);
+                    if (function_exists('installments_dispatch_reminders')) installments_dispatch_reminders($pdo);
+                    if (function_exists('installments_dispatch_whatsapp_reminders')) installments_dispatch_whatsapp_reminders($pdo);
+                } catch (Exception $e) { error_log('nav session/installment cron: ' . $e->getMessage()); }
+            }
+
+            // Recurring Task Occurrence Materializer (idempotent, concurrency-safe)
+            if (function_exists('task_reminders_materialize_occurrences')) {
+                try {
+                    task_reminders_materialize_occurrences($pdo);
+                } catch (Exception $e) { error_log('nav materializer: ' . $e->getMessage()); }
+            }
+            // Email Campaigns: run due email campaigns
+            if (file_exists(__DIR__ . '/email_campaigns_helper.php')) {
+                require_once __DIR__ . '/email_campaigns_helper.php';
+                try {
+                    email_campaigns_send_due($pdo);
+                } catch (Exception $e) { error_log('nav email campaigns cron: ' . $e->getMessage()); }
+            }
+
+            // Trigger a tiny processing batch in the background (e.g., maximum 3 queue generation and 3 dispatches)
+            if (file_exists(dirname(__DIR__) . '/cron-queue.php')) {
+                $schedStmt = $pdo->prepare("
+                    SELECT * FROM communication_campaigns
+                    WHERE status IN ('scheduled', 'active')
+                      AND (scheduled_at IS NULL OR scheduled_at <= NOW())
+                      LIMIT 1
+                ");
+                $schedStmt->execute();
+                $dueCampaign = $schedStmt->fetch();
+
+                if ($dueCampaign) {
+                    $campId = $dueCampaign['id'];
+
+                    $pdo->beginTransaction();
+
+                    $isMysql = (strpos($pdo->getAttribute(PDO::ATTR_DRIVER_NAME), 'mysql') !== false);
+                    $forUpdate = $isMysql ? ' FOR UPDATE' : '';
+
+                    // Fetch at most 3 recipients snapshot to avoid delays in admin browsing
+                    $stmtRec = $pdo->prepare("
+                        SELECT * FROM communication_campaign_recipients
+                        WHERE campaign_id = ? AND status = 'pending' AND queue_id IS NULL
+                        LIMIT 3
+                        " . $forUpdate
+                    );
+                    $stmtRec->execute([$campId]);
+                    $recipients = $stmtRec->fetchAll();
+
+                    if (!empty($recipients)) {
+                        if ($dueCampaign['status'] === 'scheduled') {
+                            $pdo->prepare("UPDATE communication_campaigns SET status = 'active', updated_at = NOW() WHERE id = ?")->execute([$campId]);
+                        }
+
+                        $criteria = json_decode($dueCampaign['segment_criteria'], true) ?: [];
+                        $campSenderId = !empty($dueCampaign['sender_account_id']) ? (int)$dueCampaign['sender_account_id'] : ($criteria['sender_account_id'] ?? null);
+                        $senderKey = $criteria['sender_key'] ?? null;
+                        require_once dirname(__DIR__) . '/includes/communication/WhatsAppAccountResolver.php';
+                        $tplResolver = WhatsAppAccountResolver::getInstance($pdo);
+                        $senderAcc = $campSenderId ? $tplResolver->getAccount($campSenderId) : ($senderKey ? $tplResolver->getAccount($senderKey) : $tplResolver->getAccount('notifications'));
+
+                        $template = null;
+                        if (!empty($dueCampaign['template_id'])) {
+                            $template = $tplResolver->getTemplateById((int)$dueCampaign['template_id'], $campSenderId);
+                        }
+                        if (!$template && !empty($dueCampaign['template_name'])) {
+                            $template = $tplResolver->resolveTemplate($dueCampaign['template_name'], $campSenderId);
+                        }
+                        if (!$template && $campSenderId === null) {
+                            $stmtTpl = $pdo->prepare("SELECT * FROM communication_templates WHERE template_name = ? AND channel = 'whatsapp' AND status = 'approved' LIMIT 1");
+                            $stmtTpl->execute([$dueCampaign['template_name']]);
+                            $template = $stmtTpl->fetch();
+                        }
+
+                        if ($template) {
+                            $varMappings = $criteria['var_mappings'] ?? [];
+                            $staticVals = $criteria['static_vals'] ?? [];
+                            $mediaUrl = $criteria['header_media'] ?? '';
+                            $meta = json_decode($template['meta_data'], true) ?: [];
+
+                            require_once dirname(__DIR__) . '/includes/communication/CommunicationEngine.php';
+                            $engine = CommunicationEngine::getInstance($pdo);
+
+                            foreach ($recipients as $rec) {
+                                $resolvedParams = [];
+                                if ($dueCampaign['target_audience'] === 'leads') {
+                                    $stmtLead = $pdo->prepare("SELECT * FROM leads WHERE id = ? LIMIT 1");
+                                    $stmtLead->execute([$rec['lead_id']]);
+                                    $lead = $stmtLead->fetch();
+                                    if ($lead) {
+                                        if ((int)($lead['is_opted_out'] ?? 0) === 1) {
+                                            $pdo->prepare("UPDATE communication_campaign_recipients SET status = 'failed', error_message = 'Lead opted out before queueing' WHERE id = ?")->execute([$rec['id']]);
+                                            continue;
+                                        }
+
+                                        $skippedParam = '';
+                                        foreach ($varMappings as $idx => $field) {
+                                            $val = ($field === 'static') ? ($staticVals[$idx] ?? '') : ($lead[$field] ?? '');
+                                            if ($val === null || trim((string)$val) === '') {
+                                                $skippedParam = ($field === 'static') ? "static_var_{$idx}" : $field;
+                                                break;
+                                            }
+                                            $resolvedParams[] = trim((string)$val);
+                                        }
+                                        if ($skippedParam !== '') {
+                                            $pdo->prepare("UPDATE communication_campaign_recipients SET status = 'failed', error_message = ? WHERE id = ?")->execute(["Skipped: Required template parameter '{$skippedParam}' is empty.", $rec['id']]);
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    $user = null;
+                                    if (!empty($rec['user_id'])) {
+                                        $stmtUser = $pdo->prepare("SELECT * FROM users WHERE (id = ? OR user_id = ?) LIMIT 1");
+                                        $stmtUser->execute([$rec['user_id'], $rec['user_id']]);
+                                        $user = $stmtUser->fetch();
+                                    }
+                                    if (empty($user)) {
+                                        $stuId = $criteria['student_id'] ?? null;
+                                        $stuAdm = $criteria['student_admission_number'] ?? null;
+                                        if (!empty($stuId) || !empty($stuAdm)) {
+                                            $stmtUser = $pdo->prepare("SELECT * FROM users WHERE (id = ? OR user_id = ?) LIMIT 1");
+                                            $stmtUser->execute([$stuId ?: 0, $stuAdm ?: '']);
+                                            $user = $stmtUser->fetch();
+                                        }
+                                    }
+                                    if ($user) {
+                                        $skippedParam = '';
+                                        foreach ($varMappings as $idx => $field) {
+                                            $val = ($field === 'static') ? ($staticVals[$idx] ?? '') : ($user[$field] ?? '');
+                                            if ($val === null || trim((string)$val) === '') {
+                                                $skippedParam = ($field === 'static') ? "static_var_{$idx}" : $field;
+                                                break;
+                                            }
+                                            $resolvedParams[] = trim((string)$val);
+                                        }
+                                        if ($skippedParam !== '') {
+                                            $pdo->prepare("UPDATE communication_campaign_recipients SET status = 'failed', error_message = ? WHERE id = ?")->execute(["Skipped: Required template parameter '{$skippedParam}' is empty.", $rec['id']]);
+                                            continue;
+                                        }
+                                    }
+                                }
+
+                                $templatePayload = [
+                                    'name' => $dueCampaign['template_name'],
+                                    'language' => $template['language'] ?: 'en',
+                                    'parameters' => $resolvedParams
+                                ];
+
+                                $headerType = $meta['header_type'] ?? 'NONE';
+                                if ($headerType === 'NONE' && !empty($meta['components'])) {
+                                    foreach ($meta['components'] as $c) {
+                                        if (($c['type'] ?? '') === 'HEADER') {
+                                            $headerType = $c['format'] ?? 'NONE';
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                $mediaUrl = $criteria['header_media'] ?? '';
+                                if (empty($mediaUrl)) {
+                                    $fallbackUrl = $meta['header_media_url'] ?? '';
+                                    if (!empty($fallbackUrl) && strpos($fallbackUrl, 'scontent.whatsapp.net') === false && strpos($fallbackUrl, 'fbcdn.net') === false) {
+                                        $mediaUrl = $fallbackUrl;
+                                    }
+                                }
+
+                                if ($headerType !== 'NONE' && $headerType !== 'TEXT' && !empty($mediaUrl)) {
+                                    $templatePayload['header_type'] = $headerType;
+                                    $templatePayload['header_parameters'] = [$mediaUrl];
+                                }
+
+                                $body = "Campaign message: {$dueCampaign['name']}";
+                                $senderArg = $senderAcc ? (int)$senderAcc['id'] : ($campSenderId ?: ($senderKey ?? 'notifications'));
+                                $idempotencyKey = "campaign:{$campId}:rec:{$rec['id']}";
+                                $queueId = $engine->queueMessage(
+                                    'whatsapp',
+                                    $rec['recipient'],
+                                    $rec['recipient_name'],
+                                    $dueCampaign['name'],
+                                    $body,
+                                    $body,
+                                    [],
+                                    $templatePayload,
+                                    $dueCampaign['created_by'],
+                                    date('Y-m-d H:i:s'),
+                                    !empty($rec['user_id']) ? (string)$rec['user_id'] : ($criteria['student_admission_number'] ?? ($criteria['student_id'] ?? null)),
+                                    'campaign_message',
+                                    0,
+                                    $senderArg,
+                                    $idempotencyKey,
+                                    CampaignConfig::CAMPAIGN_QUEUE_PRIORITY
+                                );
+
+                                $pdo->prepare("UPDATE communication_campaign_recipients SET queue_id = ?, status = 'pending' WHERE id = ?")->execute([$queueId, $rec['id']]);
+                            }
+                            $pdo->commit();
+                        } else {
+                            $pdo->prepare("UPDATE communication_campaign_recipients SET status = 'failed', error_message = 'Marketing template not found or approved' WHERE campaign_id = ? AND status = 'pending' AND queue_id IS NULL")->execute([$campId]);
+                            $pdo->commit();
+                        }
+                    } else {
+                        $pdo->commit();
+
+                        $pendingStmt = $pdo->prepare("SELECT COUNT(*) FROM communication_campaign_recipients WHERE campaign_id = ? AND queue_id IS NULL AND status = 'pending'");
+                        $pendingStmt->execute([$campId]);
+                        $pendingCount = (int)$pendingStmt->fetchColumn();
+                        if ($pendingCount === 0 && $dueCampaign['status'] === 'active') {
+                            $inFlightStmt = $pdo->prepare("
+                                SELECT COUNT(*) FROM communication_campaign_recipients cr
+                                JOIN communication_queue cq ON cr.queue_id = cq.id
+                                WHERE cr.campaign_id = ?
+                                  AND cq.status IN ('pending', 'processing', 'scheduled', 'retrying')
+                            ");
+                            $inFlightStmt->execute([$campId]);
+                            $inFlightCount = (int)$inFlightStmt->fetchColumn();
+                            if ($inFlightCount === 0) {
+                                $pdo->prepare("UPDATE communication_campaigns SET status = 'completed', updated_at = NOW() WHERE id = ?")->execute([$campId]);
+                            }
+                        }
+                    }
+                }
+
+                // Process a tiny batch of 3 pending queue items
+                require_once dirname(__DIR__) . '/includes/communication/QueueProcessor.php';
+                $processor = new QueueProcessor($pdo, 3);
+                $processor->execute();
+            }
+            return true;
+        } catch (Exception $lazyEx) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            error_log("Lazy campaign trigger failed: " . $lazyEx->getMessage());
+            return false;
         }
     }
-} catch (Exception $e) { $nav_due_leads = 0; }
-
-// Marketing unread badges (green=referral, red=coupon)
-$nav_mkt = ['referral' => 0, 'coupon' => 0];
-if (function_exists('can_access') && can_access('marketing') && file_exists(__DIR__ . '/peppian_notify.php')) {
-    require_once __DIR__ . '/peppian_notify.php';
-    try { $nav_mkt = marketing_unread_counts($pdo); } catch (Exception $e) {}
 }
 
-// Reminders: load helper, materialize recurring occurrences, and collect counts for sidebar badges and bell.
-$nav_reminders_due = [];
-$nav_reminders_pending = [];
+if (defined('PEPP_LAZY_CRON_FUNCTIONS_ONLY') && PEPP_LAZY_CRON_FUNCTIONS_ONLY === true) {
+    return;
+}
+
+// Live badge counts for the sidebar (combined single-round-trip permission-scoped query)
+$nav_pending_approvals = 0;
+$nav_due_leads = 0;
+$nav_mkt = ['referral' => 0, 'coupon' => 0];
+$nav_pending_payments  = 0;
+$nav_pending_onboarding = 0;
+$nav_due_within_10_days = 0;
+$nav_active_forms_count = 0;
+$nav_unread_submissions_count = 0;
+$nav_unread_inbox_count = 0;
+$nav_today_birthdays = 0;
+
+if (function_exists('can_access') && can_access('marketing') && file_exists(__DIR__ . '/peppian_notify.php')) {
+    require_once __DIR__ . '/peppian_notify.php';
+}
+
+// Reminders: load helper and collect authoritative summary once for sidebar badges, bell, and initial footer state.
+$nav_task_summary = null;
+$nav_has_due_reminders = false;
 $nav_task_actionable = 0;
 $nav_task_completed_unread = 0;
 if (file_exists(__DIR__ . '/reminders_helper.php')) {
@@ -43,316 +312,109 @@ if (file_exists(__DIR__ . '/reminders_helper.php')) {
     try {
         $nav_rem_admin_id = (int)($_SESSION['admin_id'] ?? 0);
         $nav_rem_username = (string)($admin_username ?? $_SESSION['admin_username'] ?? '');
-        $nav_reminders_due     = reminders_due($pdo, $nav_rem_username);
-        $nav_reminders_pending = reminders_for($pdo, $nav_rem_username, ['pending']);
-
-        // 1. Actionable Tasks (Assigned to logged-in admin: pending + in_progress, not deleted, not series parent)
-        $stmtAct = $pdo->prepare("SELECT COUNT(*) FROM reminders
-            WHERE status IN ('pending', 'in_progress')
-            AND (is_series_parent = 0 OR is_series_parent IS NULL)
-            AND (assigned_to_admin_id = ? OR (assigned_to_admin_id IS NULL AND (assigned_to_username = ? OR assigned_to = ? OR assigned_to = '__ALL__')))");
-        $stmtAct->execute([$nav_rem_admin_id, $nav_rem_username, $nav_rem_username]);
-        $nav_task_actionable = (int)$stmtAct->fetchColumn();
-
-        // 2. Unread Completion Notifications (Green badge for assigner when assignee completed their task)
-        $stmtComp = $pdo->prepare("SELECT COUNT(*) FROM task_reminder_notifications
-            WHERE (recipient_admin_id = ? OR (recipient_admin_id IS NULL AND recipient_username = ?))
-            AND notification_type = 'TASK_COMPLETED'
-            AND is_read = 0");
-        $stmtComp->execute([$nav_rem_admin_id, $nav_rem_username]);
-        $nav_task_completed_unread = (int)$stmtComp->fetchColumn();
+        $nav_task_summary = task_reminders_get_summary(
+            $pdo,
+            $nav_rem_admin_id,
+            $nav_rem_username,
+            function_exists('is_super_admin') && is_super_admin()
+        );
+        $nav_task_actionable = (int)($nav_task_summary['actionable_count'] ?? 0);
+        $nav_task_completed_unread = (int)($nav_task_summary['unread_completions_count'] ?? 0);
+        $nav_has_due_reminders = ((int)($nav_task_summary['due_count'] ?? 0) > 0 || (int)($nav_task_summary['overdue_count'] ?? 0) > 0);
     } catch (Exception $e) { error_log('nav reminders: ' . $e->getMessage()); }
 }
 
-// Background Reminders & Campaigns: runs lazily on page loads throttled with a 30s cooldown.
+// Check whether lazy background worker needs to fire asynchronously after page load (0 extra DB queries)
+$nav_needs_lazy_cron = false;
 try {
-    $nav_lazy_now = time();
-    $cooldown = 30; // 30 seconds cooldown between lazy background triggers
-
-    // Fetch last check timestamp from admin_settings
-    $stmtLazy = $pdo->prepare("SELECT setting_value FROM admin_settings WHERE setting_name = 'whatsapp_last_lazy_trigger' LIMIT 1");
-    $stmtLazy->execute();
-    $lastLazyTime = (int)$stmtLazy->fetchColumn();
-
-    if (($nav_lazy_now - $lastLazyTime) >= $cooldown) {
-        // Atomically update check timestamp
-        $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
-        if ($driver === 'mysql') {
-            $pdo->prepare("INSERT INTO admin_settings (setting_name, setting_value, updated_at) VALUES ('whatsapp_last_lazy_trigger', ?, NOW()) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value), updated_at = NOW()")->execute([(string)$nav_lazy_now]);
-        } else {
-            $pdo->prepare("INSERT OR REPLACE INTO admin_settings (setting_name, setting_value, updated_at) VALUES ('whatsapp_last_lazy_trigger', ?, datetime('now'))")->execute([(string)$nav_lazy_now]);
-        }
-
-        // Automatic session reminders (12h / 4h / 10m / start)
-        if (file_exists(__DIR__ . '/session_cron.php')) {
-            require_once __DIR__ . '/session_cron.php';
-            try {
-                if (function_exists('sessions_dispatch_due')) sessions_dispatch_due($pdo);
-                if (function_exists('installments_dispatch_reminders')) installments_dispatch_reminders($pdo);
-                if (function_exists('installments_dispatch_whatsapp_reminders')) installments_dispatch_whatsapp_reminders($pdo);
-            } catch (Exception $e) { error_log('nav session/installment cron: ' . $e->getMessage()); }
-        }
-
-        // Recurring Task Occurrence Materializer (idempotent, concurrency-safe)
-        if (function_exists('task_reminders_materialize_occurrences')) {
-            try {
-                task_reminders_materialize_occurrences($pdo);
-            } catch (Exception $e) { error_log('nav materializer: ' . $e->getMessage()); }
-        }
-        // Email Campaigns: run due email campaigns
-        if (file_exists(__DIR__ . '/email_campaigns_helper.php')) {
-            require_once __DIR__ . '/email_campaigns_helper.php';
-            try {
-                email_campaigns_send_due($pdo);
-            } catch (Exception $e) { error_log('nav email campaigns cron: ' . $e->getMessage()); }
-        }
-
-        // Trigger a tiny processing batch in the background (e.g., maximum 3 queue generation and 3 dispatches)
-        if (file_exists(dirname(__DIR__) . '/cron-queue.php')) {
-            $schedStmt = $pdo->prepare("
-                SELECT * FROM communication_campaigns
-                WHERE status IN ('scheduled', 'active')
-                  AND (scheduled_at IS NULL OR scheduled_at <= NOW())
-                  LIMIT 1
-            ");
-            $schedStmt->execute();
-            $dueCampaign = $schedStmt->fetch();
-
-            if ($dueCampaign) {
-                $campId = $dueCampaign['id'];
-
-                $pdo->beginTransaction();
-
-                $isMysql = (strpos($pdo->getAttribute(PDO::ATTR_DRIVER_NAME), 'mysql') !== false);
-                $forUpdate = $isMysql ? ' FOR UPDATE' : '';
-
-                // Fetch at most 3 recipients snapshot to avoid delays in admin browsing
-                $stmtRec = $pdo->prepare("
-                    SELECT * FROM communication_campaign_recipients
-                    WHERE campaign_id = ? AND status = 'pending' AND queue_id IS NULL
-                    LIMIT 3
-                    " . $forUpdate
-                );
-                $stmtRec->execute([$campId]);
-                $recipients = $stmtRec->fetchAll();
-
-                if (!empty($recipients)) {
-                    if ($dueCampaign['status'] === 'scheduled') {
-                        $pdo->prepare("UPDATE communication_campaigns SET status = 'active', updated_at = NOW() WHERE id = ?")->execute([$campId]);
-                    }
-
-                    $criteria = json_decode($dueCampaign['segment_criteria'], true) ?: [];
-                    $campSenderId = !empty($dueCampaign['sender_account_id']) ? (int)$dueCampaign['sender_account_id'] : ($criteria['sender_account_id'] ?? null);
-                    $senderKey = $criteria['sender_key'] ?? null;
-                    require_once dirname(__DIR__) . '/includes/communication/WhatsAppAccountResolver.php';
-                    $tplResolver = WhatsAppAccountResolver::getInstance($pdo);
-                    $senderAcc = $campSenderId ? $tplResolver->getAccount($campSenderId) : ($senderKey ? $tplResolver->getAccount($senderKey) : $tplResolver->getAccount('notifications'));
-
-                    $template = null;
-                    if (!empty($dueCampaign['template_id'])) {
-                        $template = $tplResolver->getTemplateById((int)$dueCampaign['template_id'], $campSenderId);
-                    }
-                    if (!$template && !empty($dueCampaign['template_name'])) {
-                        $template = $tplResolver->resolveTemplate($dueCampaign['template_name'], $campSenderId);
-                    }
-                    if (!$template && $campSenderId === null) {
-                        $stmtTpl = $pdo->prepare("SELECT * FROM communication_templates WHERE template_name = ? AND channel = 'whatsapp' AND status = 'approved' LIMIT 1");
-                        $stmtTpl->execute([$dueCampaign['template_name']]);
-                        $template = $stmtTpl->fetch();
-                    }
-
-                    if ($template) {
-                        $varMappings = $criteria['var_mappings'] ?? [];
-                        $staticVals = $criteria['static_vals'] ?? [];
-                        $mediaUrl = $criteria['header_media'] ?? '';
-                        $meta = json_decode($template['meta_data'], true) ?: [];
-
-                        require_once dirname(__DIR__) . '/includes/communication/CommunicationEngine.php';
-                        $engine = CommunicationEngine::getInstance($pdo);
-
-                        foreach ($recipients as $rec) {
-                            $resolvedParams = [];
-                            if ($dueCampaign['target_audience'] === 'leads') {
-                                $stmtLead = $pdo->prepare("SELECT * FROM leads WHERE id = ? LIMIT 1");
-                                $stmtLead->execute([$rec['lead_id']]);
-                                $lead = $stmtLead->fetch();
-                                if ($lead) {
-                                    if ((int)($lead['is_opted_out'] ?? 0) === 1) {
-                                        $pdo->prepare("UPDATE communication_campaign_recipients SET status = 'failed', error_message = 'Lead opted out before queueing' WHERE id = ?")->execute([$rec['id']]);
-                                        continue;
-                                    }
-
-                                    $skippedParam = '';
-                                    foreach ($varMappings as $idx => $field) {
-                                        $val = ($field === 'static') ? ($staticVals[$idx] ?? '') : ($lead[$field] ?? '');
-                                        if ($val === null || trim((string)$val) === '') {
-                                            $skippedParam = ($field === 'static') ? "static_var_{$idx}" : $field;
-                                            break;
-                                        }
-                                        $resolvedParams[] = trim((string)$val);
-                                    }
-                                    if ($skippedParam !== '') {
-                                        $pdo->prepare("UPDATE communication_campaign_recipients SET status = 'failed', error_message = ? WHERE id = ?")->execute(["Skipped: Required template parameter '{$skippedParam}' is empty.", $rec['id']]);
-                                        continue;
-                                    }
-                                }
-                            } else {
-                                $user = null;
-                                if (!empty($rec['user_id'])) {
-                                    $stmtUser = $pdo->prepare("SELECT * FROM users WHERE (id = ? OR user_id = ?) LIMIT 1");
-                                    $stmtUser->execute([$rec['user_id'], $rec['user_id']]);
-                                    $user = $stmtUser->fetch();
-                                }
-                                if (empty($user)) {
-                                    $stuId = $criteria['student_id'] ?? null;
-                                    $stuAdm = $criteria['student_admission_number'] ?? null;
-                                    if (!empty($stuId) || !empty($stuAdm)) {
-                                        $stmtUser = $pdo->prepare("SELECT * FROM users WHERE (id = ? OR user_id = ?) LIMIT 1");
-                                        $stmtUser->execute([$stuId ?: 0, $stuAdm ?: '']);
-                                        $user = $stmtUser->fetch();
-                                    }
-                                }
-                                if ($user) {
-                                    $skippedParam = '';
-                                    foreach ($varMappings as $idx => $field) {
-                                        $val = ($field === 'static') ? ($staticVals[$idx] ?? '') : ($user[$field] ?? '');
-                                        if ($val === null || trim((string)$val) === '') {
-                                            $skippedParam = ($field === 'static') ? "static_var_{$idx}" : $field;
-                                            break;
-                                        }
-                                        $resolvedParams[] = trim((string)$val);
-                                    }
-                                    if ($skippedParam !== '') {
-                                        $pdo->prepare("UPDATE communication_campaign_recipients SET status = 'failed', error_message = ? WHERE id = ?")->execute(["Skipped: Required template parameter '{$skippedParam}' is empty.", $rec['id']]);
-                                        continue;
-                                    }
-                                }
-                            }
-
-                            $templatePayload = [
-                                'name' => $dueCampaign['template_name'],
-                                'language' => $template['language'] ?: 'en',
-                                'parameters' => $resolvedParams
-                            ];
-
-                             $headerType = $meta['header_type'] ?? 'NONE';
-                             if ($headerType === 'NONE' && !empty($meta['components'])) {
-                                 foreach ($meta['components'] as $c) {
-                                     if (($c['type'] ?? '') === 'HEADER') {
-                                         $headerType = $c['format'] ?? 'NONE';
-                                         break;
-                                     }
-                                 }
-                             }
-
-                             $mediaUrl = $criteria['header_media'] ?? '';
-                             if (empty($mediaUrl)) {
-                                 $fallbackUrl = $meta['header_media_url'] ?? '';
-                                 if (!empty($fallbackUrl) && strpos($fallbackUrl, 'scontent.whatsapp.net') === false && strpos($fallbackUrl, 'fbcdn.net') === false) {
-                                     $mediaUrl = $fallbackUrl;
-                                 }
-                             }
-
-                             if ($headerType !== 'NONE' && $headerType !== 'TEXT' && !empty($mediaUrl)) {
-                                 $templatePayload['header_type'] = $headerType;
-                                 $templatePayload['header_parameters'] = [$mediaUrl];
-                             }
-
-                            $body = "Campaign message: {$dueCampaign['name']}";
-                            $senderArg = $senderAcc ? (int)$senderAcc['id'] : ($campSenderId ?: ($senderKey ?? 'notifications'));
-                            $idempotencyKey = "campaign:{$campId}:rec:{$rec['id']}";
-                            $queueId = $engine->queueMessage(
-                                'whatsapp',
-                                $rec['recipient'],
-                                $rec['recipient_name'],
-                                $dueCampaign['name'],
-                                $body,
-                                $body,
-                                [],
-                                $templatePayload,
-                                $dueCampaign['created_by'],
-                                date('Y-m-d H:i:s'),
-                                !empty($rec['user_id']) ? (string)$rec['user_id'] : ($criteria['student_admission_number'] ?? ($criteria['student_id'] ?? null)),
-                                'campaign_message',
-                                0,
-                                $senderArg,
-                                $idempotencyKey,
-                                CampaignConfig::CAMPAIGN_QUEUE_PRIORITY
-                            );
-
-                            $pdo->prepare("UPDATE communication_campaign_recipients SET queue_id = ?, status = 'pending' WHERE id = ?")->execute([$queueId, $rec['id']]);
-                        }
-                        $pdo->commit();
-                    } else {
-                        $pdo->prepare("UPDATE communication_campaign_recipients SET status = 'failed', error_message = 'Marketing template not found or approved' WHERE campaign_id = ? AND status = 'pending' AND queue_id IS NULL")->execute([$campId]);
-                        $pdo->commit();
-                    }
-                } else {
-                    $pdo->commit();
-
-                    $pendingStmt = $pdo->prepare("SELECT COUNT(*) FROM communication_campaign_recipients WHERE campaign_id = ? AND queue_id IS NULL AND status = 'pending'");
-                    $pendingStmt->execute([$campId]);
-                    $pendingCount = (int)$pendingStmt->fetchColumn();
-                    if ($pendingCount === 0 && $dueCampaign['status'] === 'active') {
-                        $inFlightStmt = $pdo->prepare("
-                            SELECT COUNT(*) FROM communication_campaign_recipients cr
-                            JOIN communication_queue cq ON cr.queue_id = cq.id
-                            WHERE cr.campaign_id = ?
-                              AND cq.status IN ('pending', 'processing', 'scheduled', 'retrying')
-                        ");
-                        $inFlightStmt->execute([$campId]);
-                        $inFlightCount = (int)$inFlightStmt->fetchColumn();
-                        if ($inFlightCount === 0) {
-                            $pdo->prepare("UPDATE communication_campaigns SET status = 'completed', updated_at = NOW() WHERE id = ?")->execute([$campId]);
-                        }
-                    }
-                }
-            }
-
-            // Process a tiny batch of 3 pending queue items
-            require_once dirname(__DIR__) . '/includes/communication/QueueProcessor.php';
-            $processor = new QueueProcessor($pdo, 3);
-            $processor->execute();
-        }
+    $lastLazyVal = function_exists('pepp_get_admin_setting')
+        ? (int)pepp_get_admin_setting($pdo, 'whatsapp_last_lazy_trigger', '0')
+        : 0;
+    if ((time() - $lastLazyVal) >= 30) {
+        $nav_needs_lazy_cron = true;
     }
-} catch (Exception $lazyEx) {
-    if ($pdo->inTransaction()) {
-        $pdo->rollBack();
-    }
-    error_log("Lazy campaign trigger failed: " . $lazyEx->getMessage());
-}
-$nav_pending_payments  = 0;
-$nav_pending_onboarding = 0;
-$nav_due_within_10_days = 0;
-$nav_active_forms_count = 0;
-$nav_unread_submissions_count = 0;
-$nav_unread_inbox_count = 0;
-try {
-    $nav_pending_approvals  = (int)$pdo->query("SELECT COUNT(*) FROM users WHERE status = 'pending'")->fetchColumn();
-    $nav_pending_payments   = (int)$pdo->query("SELECT COUNT(*) FROM instalment_details WHERE status = 'pending' AND paid_date IS NOT NULL")->fetchColumn();
-    $nav_pending_onboarding = (int)$pdo->query("SELECT COUNT(*) FROM users WHERE status = 'approved' AND (onboarding_status IS NULL OR onboarding_status <> 'completed')")->fetchColumn();
-    $nav_due_within_10_days = (int)$pdo->query("SELECT COUNT(*) FROM instalment_details WHERE status = 'pending' AND paid_date IS NULL AND rejected_at IS NULL AND due_date <= DATE_ADD(CURDATE(), INTERVAL 10 DAY)")->fetchColumn();
-    $nav_active_forms_count = (int)$pdo->query("SELECT COUNT(*) FROM campaign_forms WHERE status = 'published'")->fetchColumn();
-    $nav_unread_submissions_count = (int)$pdo->query("SELECT COUNT(*) FROM campaign_form_submissions WHERE is_read = 0 AND is_deleted = 0")->fetchColumn();
+} catch (Exception $e) {}
 
-    // Efficiently sum the unread count from conversations
-    $nav_unread_inbox_count = (int)$pdo->query("SELECT IFNULL(SUM(unread_count), 0) FROM whatsapp_conversations")->fetchColumn();
-} catch (Exception $navEx) { /* sidebar still renders */ }
-
-// Birthday count for sidebar badge
-$nav_today_birthdays = 0;
+// Execute live sidebar badge counts in a single scalar-subquery SELECT scoped to accessible modules
 try {
     $tz_nav = new DateTimeZone('Asia/Kolkata');
     $now_nav = new DateTime('now', $tz_nav);
+    $today_ymd = $now_nav->format('Y-m-d');
+    $due_10d = (clone $now_nav)->modify('+10 days')->format('Y-m-d');
     $bday_m = (int)$now_nav->format('m');
     $bday_d = (int)$now_nav->format('d');
-    // Feb 29 policy: on non-leap Feb 28, also count Feb 29 students
-    $bday_sql = "SELECT COUNT(*) FROM users WHERE status = 'approved' AND student_status = 'active' AND pepp_academic_year = (SELECT year FROM academic_years WHERE status = 'active' ORDER BY start_date DESC LIMIT 1) AND date_of_birth IS NOT NULL AND date_of_birth <> '0000-00-00' AND (MONTH(date_of_birth) = {$bday_m} AND DAY(date_of_birth) = {$bday_d})";
-    if ($bday_m === 2 && $bday_d === 28 && !$now_nav->format('L')) {
-        $bday_sql = "SELECT COUNT(*) FROM users WHERE status = 'approved' AND student_status = 'active' AND pepp_academic_year = (SELECT year FROM academic_years WHERE status = 'active' ORDER BY start_date DESC LIMIT 1) AND date_of_birth IS NOT NULL AND date_of_birth <> '0000-00-00' AND MONTH(date_of_birth) = 2 AND DAY(date_of_birth) IN (28, 29)";
+    $bday_md = $now_nav->format('m-d');
+
+    $has_tbl = function(string $t) use ($pdo): bool {
+        return function_exists('pepp_table_exists') ? pepp_table_exists($pdo, $t) : true;
+    };
+    $can_nav = function(string $k): bool {
+        return !function_exists('can_access') || can_access($k);
+    };
+
+    $badge_cols = [];
+    if ($can_nav('approvals') && $has_tbl('users')) {
+        $badge_cols[] = "(SELECT COUNT(*) FROM users WHERE status = 'pending') AS pending_approvals";
     }
-    $nav_today_birthdays = (int)$pdo->query($bday_sql)->fetchColumn();
-} catch (Exception $e) { $nav_today_birthdays = 0; }
+    if ($can_nav('onboarding') && $has_tbl('users')) {
+        $badge_cols[] = "(SELECT COUNT(*) FROM users WHERE status = 'approved' AND (onboarding_status IS NULL OR onboarding_status <> 'completed')) AS pending_onboarding";
+    }
+    if ($can_nav('installments') && $has_tbl('instalment_details')) {
+        $badge_cols[] = "(SELECT COUNT(*) FROM instalment_details WHERE status = 'pending' AND paid_date IS NOT NULL) AS pending_payments";
+        $badge_cols[] = "(SELECT COUNT(*) FROM instalment_details WHERE status = 'pending' AND paid_date IS NULL AND rejected_at IS NULL AND due_date <= '{$due_10d}') AS due_within_10_days";
+    }
+    if ($can_nav('leads') && $has_tbl('leads')) {
+        $badge_cols[] = "(SELECT COUNT(*) FROM leads WHERE next_followup_date IS NOT NULL AND next_followup_date <= '{$today_ymd}' AND status NOT IN ('converted','rejected','not_interested')) AS due_leads";
+    }
+    if ($can_nav('campaigns')) {
+        if ($has_tbl('campaign_forms')) {
+            $badge_cols[] = "(SELECT COUNT(*) FROM campaign_forms WHERE status = 'published') AS active_forms_count";
+        }
+        if ($has_tbl('campaign_form_submissions')) {
+            $badge_cols[] = "(SELECT COUNT(*) FROM campaign_form_submissions WHERE is_read = 0 AND is_deleted = 0) AS unread_submissions_count";
+        }
+    }
+    if ($can_nav('whatsapp-inbox') && $has_tbl('whatsapp_conversations')) {
+        $badge_cols[] = "(SELECT COALESCE(SUM(unread_count), 0) FROM whatsapp_conversations) AS unread_inbox_count";
+    }
+    if ($can_nav('student-birthdays') && $has_tbl('users') && $has_tbl('academic_years')) {
+        // Feb 29 policy: on non-leap Feb 28, also count Feb 29 students
+        if ($bday_m === 2 && $bday_d === 28 && !$now_nav->format('L')) {
+            $bday_expr = "SUBSTR(date_of_birth, 6, 5) IN ('02-28', '02-29')";
+        } else {
+            $bday_expr = "SUBSTR(date_of_birth, 6, 5) = '{$bday_md}'";
+        }
+        $badge_cols[] = "(SELECT COUNT(*) FROM users WHERE status = 'approved' AND student_status = 'active' AND pepp_academic_year = (SELECT year FROM academic_years WHERE status = 'active' ORDER BY start_date DESC LIMIT 1) AND date_of_birth IS NOT NULL AND date_of_birth <> '0000-00-00' AND {$bday_expr}) AS today_birthdays";
+    }
+
+    if (!empty($badge_cols)) {
+        $badge_row = $pdo->query("SELECT " . implode(", ", $badge_cols))->fetch(PDO::FETCH_ASSOC);
+        if ($badge_row) {
+            $nav_pending_approvals        = (int)($badge_row['pending_approvals'] ?? 0);
+            $nav_pending_onboarding       = (int)($badge_row['pending_onboarding'] ?? 0);
+            $nav_pending_payments         = (int)($badge_row['pending_payments'] ?? 0);
+            $nav_due_within_10_days       = (int)($badge_row['due_within_10_days'] ?? 0);
+            $nav_due_leads                = (int)($badge_row['due_leads'] ?? 0);
+            $nav_active_forms_count       = (int)($badge_row['active_forms_count'] ?? 0);
+            $nav_unread_submissions_count = (int)($badge_row['unread_submissions_count'] ?? 0);
+            $nav_unread_inbox_count       = (int)($badge_row['unread_inbox_count'] ?? 0);
+            $nav_today_birthdays          = (int)($badge_row['today_birthdays'] ?? 0);
+        }
+    }
+
+    if ($can_nav('marketing') && $has_tbl('marketing_updates')) {
+        try {
+            $stmtMkt = $pdo->query("SELECT kind, COUNT(*) AS c FROM marketing_updates WHERE seen = 0 GROUP BY kind");
+            if ($stmtMkt) {
+                while ($mr = $stmtMkt->fetch(PDO::FETCH_ASSOC)) {
+                    if (isset($mr['kind'])) {
+                        $nav_mkt[$mr['kind']] = (int)$mr['c'];
+                    }
+                }
+            }
+        } catch (Exception $mktEx) { /* legacy/test marketing_updates schema without seen/kind */ }
+    }
+} catch (Exception $navEx) { /* sidebar still renders */ }
 
 function nav_active($key, $active) { return $key === $active ? 'active' : ''; }
 
@@ -371,6 +433,8 @@ function render_nav_item($key, $active_page, $nav_data) {
     $nav_pending_payments = $nav_data['pending_payments'] ?? 0;
     $nav_due_within_10_days = $nav_data['due_within_10_days'] ?? 0;
     $nav_unread_inbox_count = $nav_data['unread_inbox_count'] ?? 0;
+    $nav_task_actionable = $nav_data['task_actionable'] ?? 0;
+    $nav_task_completed_unread = $nav_data['task_completed_unread'] ?? 0;
 
     switch ($key) {
         case 'dashboard':
@@ -651,9 +715,14 @@ $default_sidebar = [
 // Load layout from database with complete self-healing normalization & deduplication
 $sidebar_menu = $default_sidebar;
 try {
-    $stmt = $pdo->prepare("SELECT setting_value FROM admin_settings WHERE setting_name = 'sidebar_menu_config' LIMIT 1");
-    $stmt->execute();
-    $config_json = $stmt->fetchColumn();
+    $config_json = function_exists('pepp_get_admin_setting')
+        ? pepp_get_admin_setting($pdo, 'sidebar_menu_config')
+        : null;
+    if ($config_json === null && !function_exists('pepp_get_admin_setting')) {
+        $stmt = $pdo->prepare("SELECT setting_value FROM admin_settings WHERE setting_name = 'sidebar_menu_config' LIMIT 1");
+        $stmt->execute();
+        $config_json = $stmt->fetchColumn();
+    }
     if ($config_json) {
         $decoded = json_decode($config_json, true);
         if (is_array($decoded) && !empty($decoded)) {
@@ -770,11 +839,15 @@ try {
 // Load sidebar auto-collapse setting (default '1')
 $sidebar_auto_collapse = '1';
 try {
-    $st_ac = $pdo->prepare("SELECT setting_value FROM admin_settings WHERE setting_name = 'sidebar_auto_collapse' LIMIT 1");
-    $st_ac->execute();
-    $val_ac = $st_ac->fetchColumn();
-    if ($val_ac !== false && $val_ac !== null && $val_ac !== '') {
-        $sidebar_auto_collapse = (string)$val_ac;
+    if (function_exists('pepp_get_admin_setting')) {
+        $sidebar_auto_collapse = (string)pepp_get_admin_setting($pdo, 'sidebar_auto_collapse', '1');
+    } else {
+        $st_ac = $pdo->prepare("SELECT setting_value FROM admin_settings WHERE setting_name = 'sidebar_auto_collapse' LIMIT 1");
+        $st_ac->execute();
+        $val_ac = $st_ac->fetchColumn();
+        if ($val_ac !== false && $val_ac !== null && $val_ac !== '') {
+            $sidebar_auto_collapse = (string)$val_ac;
+        }
     }
 } catch (Exception $ex) {}
 
@@ -789,7 +862,9 @@ $nav_data = [
     'pending_payments' => $nav_pending_payments ?? 0,
     'due_within_10_days' => $nav_due_within_10_days ?? 0,
     'unread_inbox_count' => $nav_unread_inbox_count ?? 0,
-    'today_birthdays' => $nav_today_birthdays ?? 0
+    'today_birthdays' => $nav_today_birthdays ?? 0,
+    'task_actionable' => $nav_task_actionable ?? 0,
+    'task_completed_unread' => $nav_task_completed_unread ?? 0
 ];
 ?>
 <!DOCTYPE html>
@@ -1192,7 +1267,7 @@ $nav_data = [
     <!-- ── SIDEBAR ── -->
     <aside class="sidebar" id="sidebar">
         <div class="sidebar-brand">
-            <img src="logo.png" alt="PEPP Learning">
+            <img src="assets/img/logo-84.webp" width="42" height="42" decoding="async" alt="PEPP Learning" onerror="this.onerror=null;this.setAttribute('src','logo.png');">
             <div>
                 <div class="brand-name">PEPP Learning</div>
                 <div class="brand-sub">Admin Console</div>
@@ -1465,10 +1540,10 @@ $nav_data = [
                     <i class="fas fa-sun" id="theme-toggle-icon"></i>
                 </button>
                 <div class="task-dropdown-container" id="task-dropdown-container">
-                    <button type="button" class="reminder-bell <?php echo !empty($nav_reminders_due) ? 'has-due' : ''; ?>" id="task-reminders-bell-btn" onclick="toggleTaskRemindersDropdown(event)" title="Task Reminders" aria-label="Task Reminders">
+                    <button type="button" class="reminder-bell <?php echo !empty($nav_has_due_reminders) ? 'has-due' : ''; ?>" id="task-reminders-bell-btn" onclick="toggleTaskRemindersDropdown(event)" title="Task Reminders" aria-label="Task Reminders">
                         <i class="fas fa-bell"></i>
-                        <span class="reminder-count" id="task-reminders-badge" style="<?php echo !empty($nav_reminders_pending) ? '' : 'display:none;'; ?>">
-                            <?php echo count($nav_reminders_pending ?? []); ?>
+                        <span class="reminder-count" id="task-reminders-badge" style="<?php echo ($nav_task_actionable > 0) ? '' : 'display:none;'; ?>">
+                            <?php echo (int)$nav_task_actionable; ?>
                         </span>
                     </button>
                     <div id="task-reminders-dropdown" class="task-dropdown-menu" style="display:none;">

@@ -27,6 +27,9 @@ $error_message   = $_SESSION['error_message'] ?? '';
 unset($_SESSION['success_message'], $_SESSION['error_message']);
 
 function table_exists($pdo, $t) {
+    if (function_exists('pepp_table_exists')) {
+        return pepp_table_exists($pdo, $t);
+    }
     try {
         $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
         if ($driver === 'sqlite') {
@@ -144,7 +147,7 @@ function get_whatsapp_notif_info($pdo) {
     $time_col = isset($cols['created_at']) ? 'created_at' : (isset($cols['sent_at']) ? 'sent_at' : (isset($cols['timestamp']) ? 'timestamp' : null));
     $sender_col = isset($cols['sent_by']) ? 'sent_by' : (isset($cols['admin_username']) ? 'admin_username' : (isset($cols['created_by']) ? 'created_by' : 'sent_by'));
     $info = [
-        'has_table' => !empty($cols) && $time_col !== null,
+        'has_table' => !empty($cols) && $time_col !== null && isset($cols['student_name']) && isset($cols['phone']) && isset($cols['message']),
         'time_col' => $time_col,
         'sender_col' => $sender_col
     ];
@@ -326,7 +329,7 @@ function collect_activity($pdo, $f_admin, $f_type, $f_from, $f_to, $f_q, $f_sess
         } catch (Exception $e) { error_log('activity whatsapp: ' . $e->getMessage()); }
     }
 
-    usort($all, function ($a, $b) { return strtotime($b['at_time']) <=> strtotime($a['at_time']); });
+    usort($all, function ($a, $b) { return strcmp((string)($b['at_time'] ?? ''), (string)($a['at_time'] ?? '')); });
     return array_slice($all, 0, $limit);
 }
 
@@ -771,8 +774,8 @@ if (isset($_GET['export'])) {
         $html .= '<p><small>If the button above does not work, copy and paste the following link into your browser:<br>' . htmlspecialchars($downloadUrl) . '</small></p>';
 
         require_once __DIR__ . '/includes/mail_queue.php';
-        pepp_enqueue_mail('incubation.ngo@gmail.com', $subject, $html, '', [], 'noreply@pepplearning.in', 'PEPP Learning', 10, 'activity_log_export', $admin_username);
-        pepp_enqueue_mail('office@pepplearning.com', $subject, $html, '', [], 'noreply@pepplearning.in', 'PEPP Learning', 10, 'activity_log_export', $admin_username);
+        pepp_enqueue_mail('incubation.ngo@gmail.com', $subject, $html, '', [], pepp_mail_from_address(), pepp_mail_from_name(), 10, 'activity_log_export', $admin_username);
+        pepp_enqueue_mail('office@pepplearning.com', $subject, $html, '', [], pepp_mail_from_address(), pepp_mail_from_name(), 10, 'activity_log_export', $admin_username);
 
         $_SESSION['success_message'] = 'Export generated and queued for delivery to the configured administrators.';
     } else {
@@ -1229,7 +1232,11 @@ include 'includes/admin_nav.php';
                         </div>
                     </div>
                     <div class="timeline-list" id="timeline-list-<?php echo htmlspecialchars($sid); ?>">
-                        <?php foreach ($group['activities'] as $act):
+                        <?php
+                        $total_in_group = count($group['activities']);
+                        $max_inline_acts = ($f_session !== '') ? 5000 : 150;
+                        $visible_acts = ($total_in_group > $max_inline_acts) ? array_slice($group['activities'], 0, $max_inline_acts) : $group['activities'];
+                        foreach ($visible_acts as $act):
                             [$badge_color, $badge_icon, $badge_label] = act_badge($act['act']);
                         ?>
                             <div class="timeline-item" style="cursor:pointer;" onclick='showDetail(<?php echo json_encode($act); ?>)'>
@@ -1258,6 +1265,14 @@ include 'includes/admin_nav.php';
                                 </div>
                             </div>
                         <?php endforeach; ?>
+                        <?php if ($total_in_group > $max_inline_acts): ?>
+                            <div class="timeline-item" style="justify-content:center; background:var(--gray-50, #f8fafc); font-size:0.82rem; color:var(--secondary);">
+                                <span>Showing latest <?php echo $max_inline_acts; ?> of <?php echo number_format($total_in_group); ?> events in this session.</span>
+                                <?php if ($sid !== 'legacy_or_direct'): ?>
+                                    <a href="<?php echo e(aqs(['session' => $sid, 'page' => 1])); ?>" class="btn btn-sm btn-outline" style="margin-left:10px;">View Full Session</a>
+                                <?php endif; ?>
+                            </div>
+                        <?php endif; ?>
                     </div>
                 </div>
             <?php endforeach; ?>
