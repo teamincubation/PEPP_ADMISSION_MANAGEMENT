@@ -1264,6 +1264,13 @@ $sub_item_labels = [
     'email-reports' => 'Email Reports',
     'reports' => 'Reports & Export'
 ];
+if (function_exists('hrms_all_nav_items_flat')) {
+    foreach (hrms_all_nav_items_flat() as $hk => $hm) {
+        if (!isset($sub_item_labels[$hk])) {
+            $sub_item_labels[$hk] = $hm['label'] ?? $hk;
+        }
+    }
+}
 // Load sidebar auto-collapse setting
 $sidebar_auto_collapse = '1';
 try {

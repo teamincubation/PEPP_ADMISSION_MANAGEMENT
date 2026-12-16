@@ -1,0 +1,10 @@
+# Block all direct HTTP/HTTPS web access to HRMS CLI cron scripts
+<Files *>
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order Deny,Allow
+        Deny from all
+    </IfModule>
+</Files>

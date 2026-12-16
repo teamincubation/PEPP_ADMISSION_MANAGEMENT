@@ -214,7 +214,7 @@ class QueueProcessor {
         $engine = CommunicationEngine::getInstance($this->pdo);
         $processedCount = 0;
         $attempted = 0;
-        $testing = isset($_SERVER['HTTP_X_TESTING_MODE']) && $_SERVER['HTTP_X_TESTING_MODE'] === 'true';
+        $testing = (PHP_SAPI === 'cli' && isset($_SERVER['HTTP_X_TESTING_MODE']) && $_SERVER['HTTP_X_TESTING_MODE'] === 'true');
         $delayUs = $testing ? 0 : CampaignConfig::get($this->pdo, 'per_message_delay_ms') * 1000;
         $deadline = $startTime + CampaignConfig::get($this->pdo, 'max_run_seconds');
 

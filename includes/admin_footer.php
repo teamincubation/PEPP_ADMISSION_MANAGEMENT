@@ -1191,25 +1191,12 @@ function postponeReminder(id) {
     var lastInteraction = Date.now();
     var heartbeatInterval = 60000;
     var timer = null;
-    var latitude = null;
-    var longitude = null;
-
-    function getCookie(name) {
-        var match = document.cookie.match(new RegExp('(^| )' + name + '=([^;]+)'));
-        if (match) return decodeURIComponent(match[2]);
-        return null;
-    }
-
     function sendHeartbeat(beacon) {
-        latitude = getCookie('pepp_lat');
-        longitude = getCookie('pepp_lng');
         var payload = {
             page: page,
             module: module,
             section: section,
-            is_idle: isIdle,
-            latitude: latitude,
-            longitude: longitude
+            is_idle: isIdle
         };
 
         if (beacon && navigator.sendBeacon) {

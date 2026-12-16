@@ -101,8 +101,14 @@ if (!function_exists('pepp_invalidate_table_cache')) {
     }
 }
 
-if (!function_exists('pepp_table_exists')) {
-    function pepp_table_exists(PDO $pdo, string $table): bool {
+if (!function_exists('pepp_probe_table_exists')) {
+    /**
+     * Probe table existence with explicit three-state outcome:
+     *   true  => metadata query succeeded and table exists
+     *   false => metadata query succeeded and table does not exist (or invalid table identifier)
+     *   null  => database metadata query failed (must fail closed; never cached as absent)
+     */
+    function pepp_probe_table_exists(PDO $pdo, string $table): ?bool {
         $oid = spl_object_id($pdo);
         $norm = strtolower(trim($table));
         if ($norm === '' || !preg_match('/^[a-z0-9_]+$/', $norm)) {
@@ -118,16 +124,19 @@ if (!function_exists('pepp_table_exists')) {
                 } else {
                     $stmt = $pdo->query("SHOW TABLES");
                 }
-                if ($stmt) {
-                    while ($t = $stmt->fetchColumn()) {
-                        if ($t !== false && $t !== null) {
-                            $map[strtolower((string)$t)] = true;
-                        }
+                if (!$stmt) {
+                    return null;
+                }
+                while ($t = $stmt->fetchColumn()) {
+                    if ($t !== false && $t !== null) {
+                        $map[strtolower((string)$t)] = true;
                     }
                 }
                 $GLOBALS['_pepp_tables_cache'][$oid] = $map;
             } catch (Throwable $e) {
-                return false;
+                unset($GLOBALS['_pepp_tables_cache'][$oid]);
+                error_log('pepp_probe_table_exists preload failed: ' . $e->getMessage());
+                return null;
             }
         }
 
@@ -153,7 +162,8 @@ if (!function_exists('pepp_table_exists')) {
                     return true;
                 }
             } catch (Throwable $e) {
-                return false;
+                error_log('pepp_probe_table_exists single probe failed: ' . $e->getMessage());
+                return null;
             }
         }
 
@@ -161,9 +171,21 @@ if (!function_exists('pepp_table_exists')) {
     }
 }
 
+if (!function_exists('pepp_table_exists')) {
+    function pepp_table_exists(PDO $pdo, string $table): bool {
+        return pepp_probe_table_exists($pdo, $table) === true;
+    }
+}
+
+if (!function_exists('admins_table_existence_state')) {
+    function admins_table_existence_state(PDO $pdo): ?bool {
+        return pepp_probe_table_exists($pdo, 'admins');
+    }
+}
+
 if (!function_exists('admins_table_exists')) {
     function admins_table_exists(PDO $pdo): bool {
-        return pepp_table_exists($pdo, 'admins');
+        return admins_table_existence_state($pdo) === true;
     }
 }
 
@@ -203,19 +225,26 @@ if (!function_exists('task_reminders_ensure_schema')) {
 }
 
 $force_mysql = (getenv('PEPP_USE_MYSQL') === '1' || (!empty($_ENV['PEPP_USE_MYSQL']) && $_ENV['PEPP_USE_MYSQL'] === '1'));
-$sqlite_env_path = getenv('PEPP_SQLITE_PATH') ?: ($_ENV['PEPP_SQLITE_PATH'] ?? ($_SERVER['PEPP_SQLITE_PATH'] ?? ''));
+$sqlite_env_path = getenv('PEPP_SQLITE_PATH') ?: ($_ENV['PEPP_SQLITE_PATH'] ?? '');
+$trusted_testing_flag = getenv('PEPP_TESTING_ENV') ?: ($_ENV['PEPP_TESTING_ENV'] ?? '');
+$trusted_sqlite_flag = getenv('PEPP_USE_SQLITE') ?: ($_ENV['PEPP_USE_SQLITE'] ?? '');
+$is_cli_testing = (PHP_SAPI === 'cli' && (
+    (isset($_SERVER['HTTP_X_TESTING_MODE']) && $_SERVER['HTTP_X_TESTING_MODE'] === 'true')
+    || !empty($trusted_testing_flag)
+    || !empty($trusted_sqlite_flag)
+));
+$is_trusted_test_env = !$force_mysql && (
+    !empty($sqlite_env_path)
+    || !empty($trusted_testing_flag)
+    || !empty($trusted_sqlite_flag)
+    || $is_cli_testing
+);
 
 // Production MySQL routing: if PEPP_USE_MYSQL=1 is set, NEVER use SQLite fallback.
 if ($force_mysql) {
     $is_local_dev = false;
 } else {
-    $is_local_dev = in_array($_SERVER['SERVER_NAME'] ?? '', ['localhost', '127.0.0.1'], true)
-        || str_starts_with($_SERVER['HTTP_HOST'] ?? '', 'localhost')
-        || str_starts_with($_SERVER['HTTP_HOST'] ?? '', '127.0.0.1')
-        || (int)($_SERVER['SERVER_PORT'] ?? 0) === 8888
-        || (!empty($sqlite_env_path))
-        || ((isset($_SERVER['HTTP_X_TESTING_MODE']) && $_SERVER['HTTP_X_TESTING_MODE'] === 'true'))
-        || (php_sapi_name() === 'cli' && (getenv('PEPP_TESTING_ENV') || getenv('PEPP_USE_SQLITE')));
+    $is_local_dev = $is_trusted_test_env;
 }
 
 if ($is_local_dev) {
@@ -984,7 +1013,7 @@ if ($is_local_dev) {
             }
         }
 
-        if (!$is_persistent_sqlite || $existing_users_count < 20) {
+        if ($is_trusted_test_env && (!$is_persistent_sqlite || $existing_users_count < 20)) {
             $pdo->exec(<<<'SQL_SEED'
             INSERT OR REPLACE INTO admin_settings (setting_name, setting_value) VALUES ('whatsapp_webhook_verify_token', 'test_verify_token');
             INSERT OR REPLACE INTO admin_settings (setting_name, setting_value) VALUES ('whatsapp_app_secret', 'test_app_secret');

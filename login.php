@@ -5,6 +5,16 @@ if (session_status() === PHP_SESSION_NONE) {
         if (!is_dir($sessDir)) @mkdir($sessDir, 0777, true);
         if (is_dir($sessDir)) session_save_path($sessDir);
     }
+    $isSecure = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+             || (!empty($_SERVER['SERVER_PORT']) && (int)$_SERVER['SERVER_PORT'] === 443);
+    session_set_cookie_params([
+        'lifetime' => 0,
+        'path'     => '/',
+        'domain'   => '',
+        'secure'   => $isSecure,
+        'httponly' => true,
+        'samesite' => 'Lax',
+    ]);
     session_start();
 }
 require_once 'includes/activity_logger.php';
@@ -14,14 +24,23 @@ if (isset($_SESSION['admin_logged_in']) && $_SESSION['admin_logged_in'] === true
     require_once 'config/database.php';
     $redirect = 'dashboard.php';
     try {
-        $has_admins = false;
-        try {
-            $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
-            $has_admins = ($driver === 'sqlite')
-                ? (bool)$pdo->query("SELECT name FROM sqlite_master WHERE type='table' AND name='admins'")->fetchColumn()
-                : (bool)$pdo->query("SHOW TABLES LIKE 'admins'")->fetchColumn();
-        } catch (Exception $e) {}
-        if ($has_admins) {
+        $adminsState = null;
+        if (isset($pdo) && $pdo instanceof PDO) {
+            if (function_exists('pepp_probe_table_exists')) {
+                $adminsState = pepp_probe_table_exists($pdo, 'admins');
+            } else {
+                try {
+                    $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+                    $adminsState = ($driver === 'sqlite')
+                        ? (bool)$pdo->query("SELECT name FROM sqlite_master WHERE type='table' AND name='admins'")->fetchColumn()
+                        : (bool)$pdo->query("SHOW TABLES LIKE 'admins'")->fetchColumn();
+                } catch (Throwable $probeEx) {
+                    error_log('Login redirect admins table probe failed: ' . $probeEx->getMessage());
+                    $adminsState = null;
+                }
+            }
+        }
+        if ($adminsState === true) {
             $stmt = $pdo->prepare("SELECT role, permissions FROM admins WHERE username = ? AND status = 'active' LIMIT 1");
             $stmt->execute([$_SESSION['admin_username']]);
             $row = $stmt->fetch();
@@ -88,19 +107,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$locked) {
      *    default credentials - same behavior as before the migration.
      */
     $valid = false;
-    $role  = 'super_admin';
+    $role  = '';
+    $authMetadataFailed = false;
     try {
         require_once 'config/database.php';
 
-        $has_admins = false;
-        try {
-            $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
-            $has_admins = ($driver === 'sqlite')
-                ? (bool)$pdo->query("SELECT name FROM sqlite_master WHERE type='table' AND name='admins'")->fetchColumn()
-                : (bool)$pdo->query("SHOW TABLES LIKE 'admins'")->fetchColumn();
-        } catch (Exception $e) {}
+        $adminsState = null;
+        if (isset($pdo) && $pdo instanceof PDO) {
+            if (function_exists('pepp_probe_table_exists')) {
+                $adminsState = pepp_probe_table_exists($pdo, 'admins');
+            } else {
+                try {
+                    $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+                    $adminsState = ($driver === 'sqlite')
+                        ? (bool)$pdo->query("SELECT name FROM sqlite_master WHERE type='table' AND name='admins'")->fetchColumn()
+                        : (bool)$pdo->query("SHOW TABLES LIKE 'admins'")->fetchColumn();
+                } catch (Throwable $probeEx) {
+                    error_log('Login POST admins table probe failed: ' . $probeEx->getMessage());
+                    $adminsState = null;
+                }
+            }
+        }
 
-        if ($has_admins) {
+        if ($adminsState === true) {
             $stmt = $pdo->prepare("SELECT * FROM admins WHERE username = ? AND status = 'active' LIMIT 1");
             $stmt->execute([$username]);
             $row = $stmt->fetch();
@@ -120,8 +149,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$locked) {
                     $pdo->prepare("UPDATE admins SET last_login_at = ? WHERE id = ?")->execute([date('Y-m-d H:i:s'), $row['id']]);
                 }
             }
-        } else {
-            // Legacy single-admin mode
+        } elseif ($adminsState === false) {
+            // Only enter legacy single-admin mode when metadata check explicitly proved admins does not exist
             $stored_user = 'peppadmin';
             $stored_hash = null;
             $stmt = $pdo->prepare("SELECT setting_name, setting_value FROM admin_settings WHERE setting_name IN ('admin_username','admin_password_hash')");
@@ -133,8 +162,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$locked) {
             $valid = $stored_hash
                 ? (hash_equals($stored_user, $username) && password_verify($password, $stored_hash))
                 : ($username === 'peppadmin' && $password === 'admin123@pepp');
+            if ($valid) {
+                $role = 'super_admin';
+            }
+        } else {
+            // Metadata probe failed: fail closed; never elevate to legacy super_admin fallback
+            $authMetadataFailed = true;
+            error_log('Login POST fail-closed: admins table metadata probe failed.');
         }
-    } catch (Exception $e) {
+    } catch (Throwable $e) {
+        $authMetadataFailed = true;
         error_log('Login DB check failed: ' . $e->getMessage());
     }
 
@@ -165,9 +202,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$locked) {
         log_login($pdo, $username, $_SESSION['admin_id'], $_SESSION['session_ref']);
 
         $redirect = 'dashboard.php';
-        if ($role !== 'super_admin' && isset($row) && !empty($row['permissions'])) {
-            $raw_perms = $row['permissions'];
-            $perms = is_array($decoded = json_decode($raw_perms, true)) ? $decoded : array_map('trim', explode(',', $raw_perms));
+        if ($role !== 'super_admin' && isset($row) && trim((string)($row['permissions'] ?? '')) !== 'ALL') {
+            $raw_perms = (string)($row['permissions'] ?? '');
+            $perms = is_array($decoded = json_decode($raw_perms, true))
+                ? array_values(array_filter(array_map(static function ($v): string {
+                    return is_scalar($v) ? trim((string)$v) : '';
+                }, $decoded), static function (string $s): bool {
+                    return $s !== '';
+                }))
+                : array_values(array_filter(array_map('trim', explode(',', $raw_perms)), static function (string $s): bool {
+                    return $s !== '';
+                }));
             if (!in_array('dashboard', $perms, true)) {
                 $page_urls = [
                     'dashboard'    => 'dashboard.php',
@@ -188,12 +233,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$locked) {
                     'courses'      => 'course-management.php',
                     'faculties'    => 'faculties.php',
                     'studyplans'   => 'studyplans.php',
+                    'employee-management' => 'employee-management.php',
+                    'student-mentoring'   => 'student-mentoring.php',
                     'settings'     => 'settings.php',
                 ];
+                $matchedErp = false;
                 foreach ($page_urls as $k => $u) {
                     if (in_array($k, $perms, true)) {
                         $redirect = $u;
+                        $matchedErp = true;
                         break;
+                    }
+                }
+                if (!$matchedErp) {
+                    if (!function_exists('hrms_first_accessible_url') && is_file(__DIR__ . '/includes/hrms/hrms_auth.php')) {
+                        require_once __DIR__ . '/includes/hrms/hrms_auth.php';
+                    }
+                    if (function_exists('hrms_first_accessible_url')) {
+                        $hrmsRedirect = hrms_first_accessible_url($pdo);
+                        if ($hrmsRedirect !== null) {
+                            $redirect = $hrmsRedirect;
+                        }
                     }
                 }
             }
@@ -202,16 +262,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$locked) {
         exit();
     }
 
-    $_SESSION['login_attempts'] = $attempts + 1;
-    $_SESSION['login_lock_time'] = time();
-    $remaining = $max_attempts - $_SESSION['login_attempts'];
-    $error_message = $remaining > 0
-        ? "Invalid username or password. {$remaining} attempt(s) remaining."
-        : 'Too many failed attempts. Please wait 10 minutes and try again.';
+    if ($authMetadataFailed) {
+        if (!headers_sent()) {
+            http_response_code(503);
+        }
+        $error_message = 'Authentication service temporarily unavailable. Please try again later.';
+    } else {
+        $_SESSION['login_attempts'] = $attempts + 1;
+        $_SESSION['login_lock_time'] = time();
+        $remaining = $max_attempts - $_SESSION['login_attempts'];
+        $error_message = $remaining > 0
+            ? "Invalid username or password. {$remaining} attempt(s) remaining."
+            : 'Too many failed attempts. Please wait 10 minutes and try again.';
 
-    // Log failed login attempt
-    $fail_reason = $remaining > 0 ? 'Invalid credentials' : 'Locked out due to excessive failed attempts';
-    log_failed_login($pdo, $username, $fail_reason);
+        // Log failed login attempt (skip during database metadata outage)
+        $fail_reason = $remaining > 0 ? 'Invalid credentials' : 'Locked out due to excessive failed attempts';
+        log_failed_login($pdo, $username, $fail_reason);
+    }
 } elseif ($_SERVER['REQUEST_METHOD'] === 'POST' && $locked) {
     $wait = ceil(($lock_seconds - (time() - $lock_time)) / 60);
     $error_message = "Account temporarily locked. Try again in about {$wait} minute(s).";

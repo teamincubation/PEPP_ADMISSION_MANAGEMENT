@@ -651,6 +651,20 @@ function render_nav_item($key, $active_page, $nav_data) {
         case 'pepp-updates-settings':
             echo '<a class="nav-item ' . nav_active('pepp-updates-settings', $active_page) . '" href="pepp-updates-settings.php"><i class="fas fa-sliders"></i> Settings</a>';
             break;
+        default:
+            if (function_exists('hrms_all_nav_items_flat')) {
+                $hrmsFlat = hrms_all_nav_items_flat();
+                if (isset($hrmsFlat[$key]) && (!function_exists('hrms_nav_item_is_implemented') || hrms_nav_item_is_implemented($key))) {
+                    $hrmsMeta = $hrmsFlat[$key];
+                    $hrefRaw = (string)$hrmsMeta['file'];
+                    $href = htmlspecialchars($hrefRaw, ENT_QUOTES, 'UTF-8');
+                    $icon = htmlspecialchars((string)($hrmsMeta['icon'] ?? 'fas fa-circle'), ENT_QUOTES, 'UTF-8');
+                    $label = htmlspecialchars((string)($hrmsMeta['label'] ?? $key), ENT_QUOTES, 'UTF-8');
+                    $allowAlwaysAttr = (strpos($hrefRaw, 'hrms-') === 0 || strpos($hrefRaw, 'my-') === 0) ? ' data-allow-always="1"' : '';
+                    echo '<a class="nav-item ' . nav_active($key, $active_page) . '" href="' . $href . '"' . $allowAlwaysAttr . '><i class="' . $icon . '"></i> ' . $label . '</a>';
+                }
+            }
+            break;
     }
 }
 
@@ -711,6 +725,9 @@ $default_sidebar = [
         'items' => ['settings', 'admin-management', 'employee-management', 'admin-activity', 'email-reports', 'reports']
     ]
 ];
+if (function_exists('hrms_normalize_sidebar_sections')) {
+    $default_sidebar = hrms_normalize_sidebar_sections($default_sidebar);
+}
 
 // Load layout from database with complete self-healing normalization & deduplication
 $sidebar_menu = $default_sidebar;
@@ -772,12 +789,18 @@ try {
                 }
             }
 
-            // Restore any missing standard categories from $default_sidebar
+            // Restore any missing standard categories from $default_sidebar (defer HRMS splicing to canonical slot normalizer)
             foreach ($default_sidebar as $def_sec) {
+                if (in_array($def_sec['id'], ['my-attendance', 'attendance-management', 'attendance-settings'], true)) {
+                    continue;
+                }
                 if (!in_array($def_sec['id'], $seen_ids, true)) {
                     $normalized[] = $def_sec;
                     $seen_ids[] = $def_sec['id'];
                 }
+            }
+            if (function_exists('hrms_normalize_sidebar_sections')) {
+                $normalized = hrms_normalize_sidebar_sections($normalized);
             }
 
             // Append any remaining custom user-added categories
@@ -1131,6 +1154,15 @@ $nav_data = [
         html.theme-sepia .nav-section-label.cat-public-links {
             color: #0369a1 !important;
         }
+        .nav-section-label.cat-my-attendance { color: #059669 !important; }
+        html.theme-dark .nav-section-label.cat-my-attendance { color: #34d399 !important; }
+        html.theme-sepia .nav-section-label.cat-my-attendance { color: #047857 !important; }
+        .nav-section-label.cat-attendance-management { color: #7c3aed !important; }
+        html.theme-dark .nav-section-label.cat-attendance-management { color: #a78bfa !important; }
+        html.theme-sepia .nav-section-label.cat-attendance-management { color: #6d28d9 !important; }
+        .nav-section-label.cat-attendance-settings { color: #0891b2 !important; }
+        html.theme-dark .nav-section-label.cat-attendance-settings { color: #22d3ee !important; }
+        html.theme-sepia .nav-section-label.cat-attendance-settings { color: #0e7490 !important; }
     </style>
     <script>
         (function() {
@@ -1168,7 +1200,9 @@ $nav_data = [
             });
 
             // Action Permissions - Front-end enforcer
-            <?php if (!can_admin_delete()): ?>
+            <?php if (!can_admin_delete()
+                && !(function_exists('hrms_is_self_service_exempt') && hrms_is_self_service_exempt($pdo ?? null))
+                && !(function_exists('hrms_is_authorized_attendance_reject_action') && hrms_is_authorized_attendance_reject_action('reject', $pdo ?? null))): ?>
             document.querySelectorAll('button, a, input[type=button], input[type=submit]').forEach(function(el) {
                 var txt = (el.textContent || el.value || '').toLowerCase();
                 var onclick = (el.getAttribute('onclick') || '').toLowerCase();
@@ -1176,6 +1210,15 @@ $nav_data = [
                 var id = (el.id || '').toLowerCase();
                 var cls = (el.className || '').toLowerCase();
                 var name = (el.name || '').toLowerCase();
+                var hrmsAction = (el.getAttribute('data-hrms-action') || '').toLowerCase();
+                var btnType = (el.getAttribute('type') || '').toLowerCase();
+                if (el.hasAttribute('data-allow-always') ||
+                    cls.includes('modal-close') ||
+                    onclick.includes('closemodal') ||
+                    hrmsAction === 'non-destructive' ||
+                    (el.tagName === 'BUTTON' && btnType === 'button' && (txt.trim() === 'cancel' || txt.trim() === 'close' || txt.trim() === 'back'))) {
+                    return;
+                }
                 if (txt.includes('delete') || txt.includes('remove') || txt.includes('reject') || txt.includes('cancel') ||
                     onclick.includes('delete') || onclick.includes('remove') || onclick.includes('reject') || onclick.includes('cancel') ||
                     href.includes('delete') || href.includes('remove') || href.includes('reject') || href.includes('cancel') ||
@@ -1194,7 +1237,14 @@ $nav_data = [
             });
             <?php endif; ?>
 
-            <?php if (!can_admin_edit()): ?>
+            <?php
+            $__hrmsAuthEdit = (function_exists('hrms_is_self_service_exempt') && hrms_is_self_service_exempt($pdo ?? null))
+                || (function_exists('hrms_is_authorized_settings_route') && hrms_is_authorized_settings_route($pdo ?? null))
+                || (function_exists('hrms_is_authorized_attendance_edit_route') && hrms_is_authorized_attendance_edit_route($pdo ?? null));
+            $__hrmsAuthView = (function_exists('hrms_is_authorized_attendance_view_route') && hrms_is_authorized_attendance_view_route($pdo ?? null));
+            $__hrmsAuthExport = (function_exists('hrms_is_authorized_attendance_export_route') && hrms_is_authorized_attendance_export_route($pdo ?? null));
+            if (!can_admin_edit() && !$__hrmsAuthEdit):
+            ?>
             document.querySelectorAll('button, a, input[type=button], input[type=submit]').forEach(function(el) {
                 var txt = (el.textContent || el.value || '').toLowerCase();
                 var onclick = (el.getAttribute('onclick') || '').toLowerCase();
@@ -1202,8 +1252,8 @@ $nav_data = [
                 var id = (el.id || '').toLowerCase();
                 var cls = (el.className || '').toLowerCase();
                 var name = (el.name || '').toLowerCase();
-                // Avoid disabling filters, paging buttons, logout, or modal close buttons
-                if (txt.includes('logout') || cls.includes('modal-close') || id.includes('toggle') || cls.includes('toggle') || txt.includes('close') || txt.includes('cancel')) {
+                // Avoid disabling filters, paging buttons, logout, explicit allowed controls, or modal close buttons
+                if (el.hasAttribute('data-allow-always') || txt.includes('logout') || cls.includes('modal-close') || id.includes('toggle') || cls.includes('toggle') || txt.includes('close') || txt.includes('cancel')) {
                     return;
                 }
                 if (txt.includes('edit') || txt.includes('update') || txt.includes('save') || txt.includes('create') || txt.includes('add') || txt.includes('convert') || txt.includes('new') ||
@@ -1225,15 +1275,23 @@ $nav_data = [
             document.querySelectorAll('input, select, textarea').forEach(function(el) {
                 var name = (el.name || '').toLowerCase();
                 var id = (el.id || '').toLowerCase();
-                if (name === 'csrf_token' || name === 'search' || name.includes('filter') || id.includes('filter') || id.includes('search')) {
+                var inFilterBar = !!el.closest('.filter-bar');
+                var inExportForm = !!el.closest('[data-hrms-export-form="1"]');
+                if (name === 'csrf_token' || name === 'search' || name.includes('filter') || id.includes('filter') || id.includes('search')
+                    || (<?php echo $__hrmsAuthView ? 'true' : 'false'; ?> && inFilterBar)
+                    || (<?php echo $__hrmsAuthExport ? 'true' : 'false'; ?> && inExportForm)) {
                     return;
                 }
                 el.disabled = true;
             });
             <?php endif; ?>
 
-            <?php if (!can_admin_export()): ?>
+            <?php if (!can_admin_export()
+                && !(function_exists('hrms_is_authorized_attendance_export_route') && hrms_is_authorized_attendance_export_route($pdo ?? null))): ?>
             document.querySelectorAll('button, a, .export-dropdown, .dropdown-item').forEach(function(el) {
+                if ((el.getAttribute('data-hrms-action') || '').toLowerCase() === 'holiday-import' || el.hasAttribute('data-allow-always')) {
+                    return;
+                }
                 var txt = (el.textContent || el.value || '').toLowerCase();
                 var onclick = (el.getAttribute('onclick') || '').toLowerCase();
                 var href = (el.getAttribute('href') || '').toLowerCase();
@@ -1274,11 +1332,19 @@ $nav_data = [
             </div>
         </div>
 
-        <?php foreach ($sidebar_menu as $section): ?>
+        <?php
+        if (function_exists('hrms_normalize_sidebar_sections') && is_array($sidebar_menu)) {
+            $sidebar_menu = hrms_normalize_sidebar_sections($sidebar_menu);
+        }
+        foreach ($sidebar_menu as $section): ?>
             <?php
             $has_access = false;
             $is_collapsed = ($sidebar_auto_collapse === '0') ? '' : 'collapsed';
             foreach ($section['items'] as $item) {
+                $isHrmsKey = function_exists('hrms_is_hrms_nav_key') && hrms_is_hrms_nav_key((string)$item);
+                if ($isHrmsKey && function_exists('hrms_nav_item_is_implemented') && !hrms_nav_item_is_implemented((string)$item)) {
+                    continue;
+                }
                 if (can_access($item)) {
                     $has_access = true;
                 }
@@ -1386,137 +1452,12 @@ $nav_data = [
             });
         }
 
-        // ── NON-BLOCKING GEOLOCATION INITIALIZATION FLOW ──
-        function setPeppCookie(name, value, days) {
-            var expires = "";
-            if (days) {
-                var date = new Date();
-                date.setTime(date.getTime() + (days * 24 * 60 * 60 * 1000));
-                expires = "; expires=" + date.toUTCString();
-            }
-            document.cookie = name + "=" + encodeURIComponent(value || "") + expires + "; path=/; SameSite=Lax";
-        }
-        function getPeppCookie(name) {
-            var nameEQ = name + "=";
-            var ca = document.cookie.split(';');
-            for (var i = 0; i < ca.length; i++) {
-                var c = ca[i];
-                while (c.charAt(0) == ' ') c = c.substring(1);
-                if (c.indexOf(nameEQ) == 0) return decodeURIComponent(c.substring(nameEQ.length));
-            }
-            return null;
-        }
-
-        function showPeppLocationBanner(message, isError) {
-            var banner = document.getElementById('pepp-location-banner');
-            if (!banner) {
-                banner = document.createElement('div');
-                banner.id = 'pepp-location-banner';
-                document.body.appendChild(banner);
-            }
-            banner.style = "position:fixed; bottom:20px; right:20px; width:350px; background:#1e293b; color:#fff; z-index:999999; border-radius:12px; box-shadow:0 10px 30px rgba(0,0,0,0.3); border:1px solid " + (isError ? "#ef4444" : "#7c3aed") + "; padding:16px; font-family:'Space Grotesk',sans-serif; transition:all 0.3s ease;";
-            banner.innerHTML = `
-                <div style="display:flex; flex-direction:column; gap:12px; text-align:left;">
-                    <div style="display:flex; align-items:center; gap:8px;">
-                        <span style="color:${isError ? '#ef4444' : '#7c3aed'}; font-size:16px;"><i class="fas fa-location-dot"></i></span>
-                        <span style="font-weight:600; font-size:14px; color:#f8fafc;">Location Verification</span>
-                    </div>
-                    <p style="margin:0; font-size:13px; color:#94a3b8; line-height:1.4; font-family:'DM Sans',sans-serif;">
-                        ${message}
-                    </p>
-                    <button onclick="requestPeppLocation()" style="background:${isError ? '#ef4444' : '#7c3aed'}; color:#fff; border:none; padding:8px 16px; font-size:13px; font-weight:600; border-radius:6px; cursor:pointer; transition:all 0.15s; width:100%; display:flex; align-items:center; justify-content:center; gap:6px; font-family:'Space Grotesk',sans-serif;">
-                        <i class="fas fa-location-crosshairs"></i> ${isError ? 'Try Again' : 'Enable Location'}
-                    </button>
-                </div>
-            `;
-        }
-
-        function removePeppLocationBanner() {
-            var banner = document.getElementById('pepp-location-banner');
-            if (banner) {
-                banner.remove();
-            }
-        }
-
-        function requestPeppLocation() {
-            if (!navigator.geolocation) {
-                showPeppLocationBanner("Geolocation is not supported by your browser. Activity location tracking is unavailable.", true);
-                return;
-            }
-            navigator.geolocation.getCurrentPosition(
-                function(position) {
-                    var lat = position.coords.latitude;
-                    var lng = position.coords.longitude;
-                    var accuracy = position.coords.accuracy;
-                    var connectionType = 'unknown';
-                    if (navigator.connection && navigator.connection.effectiveType) {
-                        connectionType = navigator.connection.effectiveType;
-                    }
-
-                    var meta = {
-                        user_agent: navigator.userAgent,
-                        platform: navigator.platform,
-                        screen_width: window.screen.width,
-                        screen_height: window.screen.height,
-                        viewport_width: window.innerWidth,
-                        viewport_height: window.innerHeight,
-                        device_pixel_ratio: window.devicePixelRatio,
-                        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-                        language: navigator.language,
-                        accuracy: accuracy,
-                        connection: connectionType
-                    };
-
-                    setPeppCookie('pepp_lat', lat, 1);
-                    setPeppCookie('pepp_lng', lng, 1);
-                    setPeppCookie('pepp_meta', JSON.stringify(meta), 1);
-
-                    removePeppLocationBanner();
-
-                    // Send heartbeat immediately to register geolocation in activity logger
-                    fetch('api/activity-heartbeat.php', {
-                        method: 'POST',
-                        headers: {
-                            'Content-Type': 'application/json',
-                            'X-Requested-With': 'XMLHttpRequest'
-                        },
-                        body: JSON.stringify({
-                            page: <?php echo json_encode(basename($_SERVER['SCRIPT_NAME'])); ?>,
-                            module: <?php echo json_encode($cur_sec ?? 'Other'); ?>,
-                            section: <?php echo json_encode($cur_sec ?? 'Other'); ?>,
-                            is_idle: 0,
-                            latitude: lat,
-                            longitude: lng
-                        })
-                    }).catch(function(e) {});
-                },
-                function(error) {
-                    var msg = "Location access is required for activity tracking.";
-                    if (error.code === error.PERMISSION_DENIED) {
-                        msg = "Location access is disabled. Activity location tracking is unavailable.";
-                    } else if (error.code === error.POSITION_UNAVAILABLE) {
-                        msg = "GPS/Location position is unavailable. Activity location tracking is unavailable.";
-                    } else if (error.code === error.TIMEOUT) {
-                        msg = "Location request timed out. Activity location tracking is unavailable.";
-                    }
-                    showPeppLocationBanner(msg, true);
-                },
-                {
-                    enableHighAccuracy: true,
-                    timeout: 10000,
-                    maximumAge: 0
-                }
-            );
-        }
-
-        // Run check on page load
+        // Background GPS tracking removed for employee privacy (Phase 3.2 C-2):
+        // GPS location is requested strictly on-demand inside My Attendance check-in/check-out actions.
         (function() {
-            var lat = getPeppCookie('pepp_lat');
-            var lng = getPeppCookie('pepp_lng');
-            if (!lat || !lng) {
-                showPeppLocationBanner("Location access is required for activity tracking.", false);
-                requestPeppLocation();
-            }
+            ['pepp_lat', 'pepp_lng', 'pepp_meta'].forEach(function(cName) {
+                document.cookie = cName + '=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/; SameSite=Lax';
+            });
         })();
         </script>
 

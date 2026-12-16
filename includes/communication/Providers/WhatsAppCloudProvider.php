@@ -32,7 +32,7 @@ class WhatsAppCloudProvider implements CommunicationProviderInterface {
 
         $payload = $this->buildMessagePayload($to, $subject, $bodyHtml, $bodyText, $attachments, $templateData);
 
-        if (isset($_SERVER['HTTP_X_TESTING_MODE']) && $_SERVER['HTTP_X_TESTING_MODE'] === 'true') {
+        if (PHP_SAPI === 'cli' && isset($_SERVER['HTTP_X_TESTING_MODE']) && $_SERVER['HTTP_X_TESTING_MODE'] === 'true') {
             if ($cleanPhone === '910000000001') {
                 $this->lastError = 'HTTP 400: This message was not delivered to maintain healthy ecosystem engagement.';
                 $this->lastErrorCode = 131053;

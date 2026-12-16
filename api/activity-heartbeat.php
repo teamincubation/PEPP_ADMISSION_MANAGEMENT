@@ -4,6 +4,15 @@
  */
 
 if (session_status() === PHP_SESSION_NONE) {
+    if (!session_save_path()) {
+        $sessDir = sys_get_temp_dir() . '/php_sessions';
+        if (!is_dir($sessDir)) {
+            @mkdir($sessDir, 0777, true);
+        }
+        if (is_dir($sessDir)) {
+            session_save_path($sessDir);
+        }
+    }
     session_start();
 }
 
@@ -35,21 +44,7 @@ $module = trim($input['module'] ?? '');
 $section = trim($input['section'] ?? '');
 $is_idle = isset($input['is_idle']) ? (int)$input['is_idle'] : 0;
 
-// Geolocation coordinate parsing and cookie caching
-if (isset($input['latitude']) && is_numeric($input['latitude'])) {
-    setcookie('pepp_lat', $input['latitude'], [
-        'expires' => time() + 86400 * 30, 'path' => '/',
-        'httponly' => true, 'samesite' => 'Lax'
-    ]);
-    $_COOKIE['pepp_lat'] = $input['latitude'];
-}
-if (isset($input['longitude']) && is_numeric($input['longitude'])) {
-    setcookie('pepp_lng', $input['longitude'], [
-        'expires' => time() + 86400 * 30, 'path' => '/',
-        'httponly' => true, 'samesite' => 'Lax'
-    ]);
-    $_COOKIE['pepp_lng'] = $input['longitude'];
-}
+// Background GPS coordinate capture removed from activity heartbeat (Phase 3.2 C-2)
 
 if ($page) {
     $page = basename($page);

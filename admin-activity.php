@@ -67,6 +67,8 @@ function get_activity_type_where($f_type) {
             return "(action_type LIKE '%update%' OR action_type LIKE '%edit%' OR action_type LIKE '%change%' OR action_type IN ('permissions_changed','staff_status_change'))";
         case 'deletes':
             return "(action_type LIKE '%delete%' OR action_type LIKE '%clear%' OR action_type IN ('admin_deleted','activity_deleted','activity_cleared','staff_admin_unlinked'))";
+        case 'hrms':
+            return "(module = 'HRMS' OR action_type LIKE 'hrms_%')";
         case 'admin_event':
             return "(action_type NOT IN ('login','logout','auto_logout','forced_logout','failed_login','page_view','heartbeat') AND is_heartbeat = 0)";
         case 'heartbeat':
@@ -917,6 +919,7 @@ function act_badge($act) {
     if ($act === 'page_view') return ['blue', 'fa-eye', 'Page View'];
     if ($act === 'heartbeat') return ['sky', 'fa-pulse fa-heartbeat', 'Heartbeat'];
     if (in_array($act, ['sensitive_data_reveal', 'sensitive_data_copy'], true)) return ['amber', 'fa-shield-halved', ucwords(str_replace('_', ' ', $act))];
+    if (strpos($act, 'hrms_') === 0) return ['indigo', 'fa-user-clock', ucwords(str_replace('_', ' ', $act))];
     if (strpos($act, 'staff_') === 0) return ['indigo', 'fa-id-badge', ucwords(str_replace('_', ' ', $act))];
     if (strpos($act, 'student_') === 0) return ['emerald', 'fa-user-graduate', ucwords(str_replace('_', ' ', $act))];
     if (strpos($act, 'admin_') === 0 || strpos($act, 'lead_') === 0 || strpos($act, 'invoice') === 0 ||
@@ -1064,6 +1067,7 @@ include 'includes/admin_nav.php';
                     <option value="deletes"        <?php echo $f_type === 'deletes' ? 'selected' : ''; ?>>Delete / Clear Events</option>
                     <option value="admin_event"    <?php echo $f_type === 'admin_event' ? 'selected' : ''; ?>>System Events</option>
                     <option value="heartbeat"      <?php echo $f_type === 'heartbeat' ? 'selected' : ''; ?>>Heartbeats &amp; Telemetry</option>
+                    <option value="hrms"           <?php echo $f_type === 'hrms' ? 'selected' : ''; ?>>HRMS &amp; Attendance</option>
                     <option value="all_activities" <?php echo $f_type === 'all_activities' ? 'selected' : ''; ?>>All Raw Records (incl. Heartbeats)</option>
                 </select>
             </div>
@@ -1079,6 +1083,7 @@ include 'includes/admin_nav.php';
                     <option value="Academics" <?php echo $f_module === 'Academics' ? 'selected' : ''; ?>>Academics</option>
                     <option value="Settings" <?php echo $f_module === 'Settings' ? 'selected' : ''; ?>>Settings</option>
                     <option value="Admin Panel" <?php echo $f_module === 'Admin Panel' ? 'selected' : ''; ?>>Admin Panel</option>
+                    <option value="HRMS" <?php echo $f_module === 'HRMS' ? 'selected' : ''; ?>>HRMS &amp; Attendance</option>
                 </select>
             </div>
             <div class="field" style="flex:1; min-width:120px;">
@@ -1206,13 +1211,13 @@ include 'includes/admin_nav.php';
                 $time_span = date('h:i A', strtotime($first_act['at_time'])) . ' - ' . date('h:i A', strtotime($last_act['at_time']));
                 $date_span = date('d M Y', strtotime($last_act['at_time']));
             ?>
-                <div class="session-card" id="session-card-<?php echo htmlspecialchars($sid); ?>">
-                    <div class="session-header" onclick="toggleSession('<?php echo htmlspecialchars($sid); ?>')">
+                <div class="session-card" id="session-card-<?php echo htmlspecialchars($sid, ENT_QUOTES, 'UTF-8'); ?>">
+                    <div class="session-header" onclick="<?php echo htmlspecialchars('toggleSession(' . json_encode($sid, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT) . ')', ENT_QUOTES, 'UTF-8'); ?>">
                         <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                             <i class="fas fa-user-tie" style="color:var(--accent); margin-right:2px;"></i>
                             <strong><?php echo e($group['admin_name']); ?></strong>
                             <?php if ($sid !== 'legacy_or_direct'): ?>
-                                <span style="font-size:0.8rem; color:var(--secondary);" title="<?php echo htmlspecialchars($sid); ?>">Session: <code><?php echo htmlspecialchars(substr($sid, 0, 12)); ?>...</code></span>
+                                <span style="font-size:0.8rem; color:var(--secondary);" title="<?php echo htmlspecialchars($sid, ENT_QUOTES, 'UTF-8'); ?>">Session: <code><?php echo htmlspecialchars(substr($sid, 0, 12), ENT_QUOTES, 'UTF-8'); ?>...</code></span>
                             <?php else: ?>
                                 <span class="badge gray" style="font-size:0.7rem;">Direct DB Audit / Legacy</span>
                             <?php endif; ?>
@@ -1226,12 +1231,12 @@ include 'includes/admin_nav.php';
                                 <?php if ($group['ip']): ?><i class="fas fa-network-wired"></i> <?php echo e($group['ip']); ?><?php endif; ?>
                                 <?php if ($group['loc']): ?> · <i class="fas fa-map-pin"></i> <?php echo e($group['loc']); ?><?php endif; ?>
                             </div>
-                            <button class="session-toggle-btn" aria-expanded="false" aria-controls="timeline-list-<?php echo htmlspecialchars($sid); ?>" onclick="event.stopPropagation(); toggleSession('<?php echo htmlspecialchars($sid); ?>')" title="Toggle session activities">
+                            <button class="session-toggle-btn" aria-expanded="false" aria-controls="timeline-list-<?php echo htmlspecialchars($sid, ENT_QUOTES, 'UTF-8'); ?>" onclick="<?php echo htmlspecialchars('event.stopPropagation(); toggleSession(' . json_encode($sid, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT) . ')', ENT_QUOTES, 'UTF-8'); ?>" title="Toggle session activities">
                                 <i class="fas fa-chevron-down"></i>
                             </button>
                         </div>
                     </div>
-                    <div class="timeline-list" id="timeline-list-<?php echo htmlspecialchars($sid); ?>">
+                    <div class="timeline-list" id="timeline-list-<?php echo htmlspecialchars($sid, ENT_QUOTES, 'UTF-8'); ?>">
                         <?php
                         $total_in_group = count($group['activities']);
                         $max_inline_acts = ($f_session !== '') ? 5000 : 150;
@@ -1239,7 +1244,7 @@ include 'includes/admin_nav.php';
                         foreach ($visible_acts as $act):
                             [$badge_color, $badge_icon, $badge_label] = act_badge($act['act']);
                         ?>
-                            <div class="timeline-item" style="cursor:pointer;" onclick='showDetail(<?php echo json_encode($act); ?>)'>
+                            <div class="timeline-item" style="cursor:pointer;" onclick="<?php echo htmlspecialchars('showDetail(' . json_encode($act, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT) . ')', ENT_QUOTES, 'UTF-8'); ?>">
                                 <span style="font-size:0.8rem; color:var(--secondary); width:80px; flex-shrink:0;">
                                     <?php echo date('h:i:s A', strtotime($act['at_time'])); ?>
                                 </span>
@@ -1362,40 +1367,59 @@ function showDetail(act) {
 
     // Geographical coordinates display
     let geo = document.getElementById('det-geo-section');
-    if (act.lat && act.lng) {
+    const latNum = Number(act.lat);
+    const lngNum = Number(act.lng);
+    if (act.lat !== null && act.lat !== '' && act.lng !== null && act.lng !== '' && Number.isFinite(latNum) && Number.isFinite(lngNum)) {
         geo.style.display = 'block';
-        document.getElementById('det-coords').textContent = 'Lat: ' + act.lat + ', Lng: ' + act.lng;
-        document.getElementById('det-map-link').href = 'https://www.google.com/maps?q=' + act.lat + ',' + act.lng;
+        document.getElementById('det-coords').textContent = 'Lat: ' + latNum + ', Lng: ' + lngNum;
+        document.getElementById('det-map-link').href = 'https://www.google.com/maps?q=' + encodeURIComponent(String(latNum)) + ',' + encodeURIComponent(String(lngNum));
     } else {
         geo.style.display = 'none';
     }
 
-    // Parse metadata JSON
+    // Parse metadata JSON (safe DOM construction; never innerHTML)
     let metaSection = document.getElementById('det-meta-section');
+    let metaContainer = document.getElementById('det-meta-table');
+    metaContainer.textContent = '';
     if (act.meta) {
         try {
             const meta = typeof act.meta === 'string' ? JSON.parse(act.meta) : act.meta;
-            let h = '<table class=\"data-table\" style=\"width:100%; border-collapse:collapse; font-size:0.78rem;\">';
-            h += '<tbody>';
-            const labels = {
-                user_agent: 'User Agent',
-                platform: 'Platform / OS',
-                screen_width: 'Screen Width',
-                screen_height: 'Screen Height',
-                viewport_width: 'Viewport Width',
-                viewport_height: 'Viewport Height',
-                device_pixel_ratio: 'Pixel Ratio',
-                timezone: 'Timezone',
-                language: 'Language',
-                accuracy: 'GPS Accuracy',
-                connection: 'Connection'
-            };
-            for (const k in meta) {
-                h += `<tr><td style=\"padding:4px 8px; border-bottom:1px solid var(--border); font-weight:600; width:140px;\">\${labels[k] || k}</td><td style=\"padding:4px 8px; border-bottom:1px solid var(--border); word-break:break-all;\">\${escH(String(meta[k]))}</td></tr>`;
+            if (!meta || typeof meta !== 'object') {
+                metaSection.style.display = 'none';
+            } else {
+                const labels = {
+                    user_agent: 'User Agent',
+                    platform: 'Platform / OS',
+                    screen_width: 'Screen Width',
+                    screen_height: 'Screen Height',
+                    viewport_width: 'Viewport Width',
+                    viewport_height: 'Viewport Height',
+                    device_pixel_ratio: 'Pixel Ratio',
+                    timezone: 'Timezone',
+                    language: 'Language',
+                    accuracy: 'GPS Accuracy',
+                    connection: 'Connection'
+                };
+                const tbl = document.createElement('table');
+                tbl.className = 'data-table';
+                tbl.style.cssText = 'width:100%; border-collapse:collapse; font-size:0.78rem;';
+                const tbody = document.createElement('tbody');
+                for (const k of Object.keys(meta)) {
+                    const tr = document.createElement('tr');
+                    const tdKey = document.createElement('td');
+                    tdKey.style.cssText = 'padding:4px 8px; border-bottom:1px solid var(--border); font-weight:600; width:140px;';
+                    tdKey.textContent = Object.prototype.hasOwnProperty.call(labels, k) ? labels[k] : k;
+                    const tdVal = document.createElement('td');
+                    tdVal.style.cssText = 'padding:4px 8px; border-bottom:1px solid var(--border); word-break:break-all;';
+                    tdVal.textContent = String(meta[k]);
+                    tr.appendChild(tdKey);
+                    tr.appendChild(tdVal);
+                    tbody.appendChild(tr);
+                }
+                tbl.appendChild(tbody);
+                metaContainer.appendChild(tbl);
+                metaSection.style.display = 'block';
             }
-            h += '</tbody></table>';
-            document.getElementById('det-meta-table').innerHTML = h;
-            metaSection.style.display = 'block';
         } catch (e) {
             metaSection.style.display = 'none';
         }

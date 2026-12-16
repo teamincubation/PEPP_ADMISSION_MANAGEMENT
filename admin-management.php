@@ -35,6 +35,7 @@ $form_ca_can_view_bank = false;
 $form_ca_can_copy_bank = false;
 $form_ca_perm_all = false;
 $form_ca_perms = [];
+$form_ca_hrms_perms = [];
 
 $edit_admin_error = '';
 $reopen_edit_admin_modal = false;
@@ -57,6 +58,7 @@ $form_ea_can_view_bank = false;
 $form_ea_can_copy_bank = false;
 $form_ea_perm_all = false;
 $form_ea_perms = [];
+$form_ea_hrms_perms = [];
 
 if (!admins_table_exists($pdo)) {
     $active_page = 'admin-management';
@@ -219,6 +221,9 @@ if (isset($_GET['action']) && $_GET['action'] === 'get_admin_details' && isset($
             echo json_encode(['success' => false, 'error' => 'Admin record not found.']);
             exit;
         }
+        $adm['hrms_permissions'] = function_exists('hrms_get_admin_permissions')
+            ? hrms_get_admin_permissions($pdo, (int)$adm['id'], true)
+            : [];
         echo json_encode(['success' => true, 'admin' => $adm]);
     } catch (Exception $e) {
         echo json_encode(['success' => false, 'error' => 'Failed to load admin details: ' . $e->getMessage()]);
@@ -254,6 +259,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $form_ca_can_copy_bank = isset($_POST['can_copy_bank_credentials']);
                 $form_ca_perm_all = isset($_POST['perm_all']);
                 $form_ca_perms = (array)($_POST['perms'] ?? []);
+                $form_ca_hrms_perms = array_values(array_filter(array_map('trim', (array)($_POST['hrms_perms'] ?? []))));
 
                 $perms = $form_ca_perm_all
                     ? 'ALL'
@@ -363,6 +369,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                                 log_admin_activity($pdo, $admin_username, 'admin_created', "Created admin \"{$form_ca_username}\" ({$form_ca_admin_type})" . ($selected_emp ? " linked to {$selected_emp['employee_id']}" : "") . " with access: {$perms}");
 
+                                if (function_exists('hrms_save_admin_permissions') && $new_admin_id > 0) {
+                                    hrms_save_admin_permissions($pdo, $new_admin_id, $form_ca_hrms_perms, (int)($_SESSION['admin_id'] ?? 0), $admin_username);
+                                }
+
                                 $pdo->commit();
                                 $success_message = "Admin \"{$form_ca_username}\" created." . ($selected_emp ? " Linked to staff {$selected_emp['full_name']} ({$selected_emp['employee_id']})." : "");
 
@@ -388,6 +398,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 $form_ca_can_copy_bank = false;
                                 $form_ca_perm_all = false;
                                 $form_ca_perms = [];
+                                $form_ca_hrms_perms = [];
                             } catch (Exception $ex) {
                                 if ($pdo->inTransaction()) {
                                     $pdo->rollBack();
@@ -430,6 +441,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $allow_phone_call = isset($_POST['allow_phone_call']) ? 1 : 0;
                     $can_view_bank = isset($_POST['can_view_bank_credentials']) ? 1 : 0;
                     $can_copy_bank = isset($_POST['can_copy_bank_credentials']) ? 1 : 0;
+                    $form_ea_hrms_perms = array_values(array_filter(array_map('trim', (array)($_POST['hrms_perms'] ?? []))));
 
                     if ($perms === '') {
                         $error_message = 'Grant at least one page, or tick Full access.';
@@ -478,10 +490,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $form_ea_perm_all = isset($_POST['perm_all']);
                         $form_ea_perms = (array)($_POST['perms'] ?? []);
                     } else {
-                        $pdo->prepare("UPDATE admins SET permissions = ?, full_name = ?, email = ?, google_email = ?, phone = ?, admin_type = ?, credential_visibility = ?, credential_visibility_scopes = ?, can_edit = ?, can_delete = ?, can_export = ?, allow_copy_email = ?, allow_whatsapp_chat = ?, allow_phone_call = ?, can_view_bank_credentials = ?, can_copy_bank_credentials = ? WHERE id = ?")
-                            ->execute([$perms, $name, $email ?: null, ($gemail ?: $email) ?: null, $phone ?: null, $admin_type_upd, $cred_vis, $scopes, $can_edit, $can_delete, $can_export, $allow_copy_email, $allow_whatsapp_chat, $allow_phone_call, $can_view_bank, $can_copy_bank, $id]);
-                        log_admin_activity($pdo, $admin_username, 'permissions_changed', "Access, bank permissions and visibility for \"{$target['username']}\" updated.");
-                        $success_message = "Access and visibility updated for {$target['username']}.";
+                        $ownTx = !$pdo->inTransaction();
+                        if ($ownTx) {
+                            $pdo->beginTransaction();
+                        }
+                        try {
+                            $pdo->prepare("UPDATE admins SET permissions = ?, full_name = ?, email = ?, google_email = ?, phone = ?, admin_type = ?, credential_visibility = ?, credential_visibility_scopes = ?, can_edit = ?, can_delete = ?, can_export = ?, allow_copy_email = ?, allow_whatsapp_chat = ?, allow_phone_call = ?, can_view_bank_credentials = ?, can_copy_bank_credentials = ? WHERE id = ?")
+                                ->execute([$perms, $name, $email ?: null, ($gemail ?: $email) ?: null, $phone ?: null, $admin_type_upd, $cred_vis, $scopes, $can_edit, $can_delete, $can_export, $allow_copy_email, $allow_whatsapp_chat, $allow_phone_call, $can_view_bank, $can_copy_bank, $id]);
+                            if (function_exists('hrms_save_admin_permissions')) {
+                                hrms_save_admin_permissions($pdo, (int)$id, $form_ea_hrms_perms, (int)($_SESSION['admin_id'] ?? 0), $admin_username);
+                            }
+                            log_admin_activity($pdo, $admin_username, 'permissions_changed', "Access, bank permissions and visibility for \"{$target['username']}\" updated.");
+                            if ($ownTx) {
+                                $pdo->commit();
+                            }
+                            $success_message = "Access and visibility updated for {$target['username']}.";
+                        } catch (Throwable $txErr) {
+                            if ($ownTx && $pdo->inTransaction()) {
+                                $pdo->rollBack();
+                            }
+                            throw new RuntimeException($txErr->getMessage(), 0, $txErr);
+                        }
                     }
                 }
             } elseif ($action === 'toggle_status') {
@@ -633,6 +662,18 @@ try {
     $error_message = $error_message ?: 'Could not load admins.';
 }
 
+$hrmsPermCounts = [];
+if (function_exists('hrms_schema_ready') && hrms_schema_ready($pdo)) {
+    try {
+        $stHp = $pdo->query("SELECT admin_id, COUNT(*) AS cnt FROM hrms_admin_permissions GROUP BY admin_id");
+        foreach ($stHp ? $stHp->fetchAll(PDO::FETCH_ASSOC) : [] as $hpr) {
+            $hrmsPermCounts[(int)$hpr['admin_id']] = (int)$hpr['cnt'];
+        }
+    } catch (Throwable $e) {
+        $hrmsPermCounts = [];
+    }
+}
+
 // ── Unlinked Registered Employees for Create Admin Dropdown ───────────
 $unlinked_employees = [];
 try {
@@ -736,6 +777,12 @@ include 'includes/admin_nav.php';
                             <?php foreach ($permList as $p): ?>
                                 <span class="badge gray" style="margin:1px 2px;"><?php echo e($GLOBALS['ADMIN_PAGES'][$p][0]); ?></span>
                             <?php endforeach; ?>
+                        <?php endif; ?>
+                        <?php $hpCount = (int)($hrmsPermCounts[(int)$a['id']] ?? 0); ?>
+                        <?php if ($isSuper): ?>
+                            <div style="margin-top:4px;"><span class="badge blue" style="font-size:0.65rem;"><i class="fas fa-user-clock"></i> HRMS: All 13</span></div>
+                        <?php elseif ($hpCount > 0): ?>
+                            <div style="margin-top:4px;"><span class="badge blue" style="font-size:0.65rem;"><i class="fas fa-user-clock"></i> HRMS: <?php echo $hpCount; ?></span></div>
                         <?php endif; ?>
                     </td>
                     <td class="cell-sub">
@@ -965,6 +1012,41 @@ include 'includes/admin_nav.php';
                     </div>
                 </div>
 
+                <!-- 12b. Granular HRMS & Attendance Permissions (Independent of Legacy ALL) -->
+                <div style="background:var(--card);border:1px solid var(--border);border-radius:12px;padding:12px 14px;margin-bottom:14px;">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+                        <span style="font-size:.82rem;font-weight:700;color:var(--foreground);">
+                            <i class="fas fa-user-clock" style="color:var(--accent);margin-right:6px;"></i>Granular HRMS &amp; Attendance Permissions (13 Capabilities)
+                        </span>
+                        <span style="font-size:.72rem;background:#fef3c7;color:#92400e;border-radius:999px;padding:2px 9px;font-weight:600;">
+                            Never auto-granted by "Full Access (ALL Pages)"
+                        </span>
+                    </div>
+                    <?php
+                    $caHrmsCatalog = function_exists('hrms_permission_catalog') ? hrms_permission_catalog() : [];
+                    $caHrmsGrouped = [];
+                    foreach ($caHrmsCatalog as $hk => $hm) {
+                        $caHrmsGrouped[$hm['group'] ?? 'General'][$hk] = $hm;
+                    }
+                    foreach ($caHrmsGrouped as $grpTitle => $grpPerms):
+                    ?>
+                        <div style="margin-top:8px;">
+                            <div style="font-size:.73rem;font-weight:700;color:var(--muted-foreground);text-transform:uppercase;letter-spacing:.04em;margin-bottom:4px;"><?php echo htmlspecialchars($grpTitle, ENT_QUOTES, 'UTF-8'); ?></div>
+                            <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:6px;">
+                                <?php foreach ($grpPerms as $hk => $hm): ?>
+                                    <label style="display:flex;align-items:flex-start;gap:7px;font-size:.79rem;padding:6px 8px;background:var(--surface);border:1px solid var(--border);border-radius:8px;cursor:pointer;">
+                                        <input type="checkbox" name="hrms_perms[]" value="<?php echo htmlspecialchars($hk, ENT_QUOTES, 'UTF-8'); ?>" class="ca-hrms-perm" style="margin-top:2px;accent-color:var(--accent);" <?php echo in_array($hk, $form_ca_hrms_perms, true) ? 'checked' : ''; ?>>
+                                        <span>
+                                            <strong><?php echo htmlspecialchars($hm['label'], ENT_QUOTES, 'UTF-8'); ?></strong>
+                                            <?php if (!empty($hm['sensitive'])): ?><span style="font-size:.66rem;background:#fee2e2;color:#991b1b;padding:1px 5px;border-radius:4px;margin-left:3px;">Sensitive</span><?php endif; ?>
+                                        </span>
+                                    </label>
+                                <?php endforeach; ?>
+                            </div>
+                        </div>
+                    <?php endforeach; ?>
+                </div>
+
                 <!-- 13. Full Access & Page Permissions -->
                 <label style="display:inline-flex;align-items:center;gap:8px;font-size:.84rem;font-weight:700;background:var(--green-soft);color:var(--green-ink);border-radius:50px;padding:7px 16px;cursor:pointer;margin-bottom:10px;">
                     <input type="checkbox" name="perm_all" value="1" id="ca-all" onchange="toggleAll(this, 'ca-perms')" style="width:16px;height:16px;accent-color:var(--green-ink);" <?php echo $form_ca_perm_all ? 'checked' : ''; ?>>
@@ -1101,6 +1183,42 @@ include 'includes/admin_nav.php';
                             </label>
                         </div>
                     </div>
+                </div>
+                <div style="background:var(--card);border:1px solid var(--border);border-radius:12px;padding:12px 14px;margin-bottom:14px;">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+                        <span style="font-size:.82rem;font-weight:700;color:var(--foreground);">
+                            <i class="fas fa-user-clock" style="color:var(--accent);margin-right:6px;"></i>Granular HRMS &amp; Attendance Permissions
+                        </span>
+                        <span style="font-size:.72rem;background:#fef3c7;color:#92400e;border-radius:999px;padding:2px 9px;font-weight:600;">
+                            Independent of "Full Access (ALL Pages)"
+                        </span>
+                    </div>
+                    <div id="pm-hrms-super-note" style="display:none;font-size:.76rem;color:#1e40af;background:#dbeafe;padding:6px 10px;border-radius:8px;margin-bottom:8px;">
+                        Super Admin automatically holds all HRMS permissions.
+                    </div>
+                    <?php
+                    $eaHrmsCatalog = function_exists('hrms_permission_catalog') ? hrms_permission_catalog() : [];
+                    $eaHrmsGrouped = [];
+                    foreach ($eaHrmsCatalog as $hk => $hm) {
+                        $eaHrmsGrouped[$hm['group'] ?? 'General'][$hk] = $hm;
+                    }
+                    foreach ($eaHrmsGrouped as $grpTitle => $grpPerms):
+                    ?>
+                        <div style="margin-top:8px;">
+                            <div style="font-size:.72rem;font-weight:700;color:var(--muted-foreground);text-transform:uppercase;letter-spacing:.04em;margin-bottom:4px;"><?php echo htmlspecialchars($grpTitle, ENT_QUOTES, 'UTF-8'); ?></div>
+                            <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(215px,1fr));gap:6px;">
+                                <?php foreach ($grpPerms as $hk => $hm): ?>
+                                    <label style="display:flex;align-items:flex-start;gap:7px;font-size:.78rem;padding:6px 8px;background:var(--surface);border:1px solid var(--border);border-radius:8px;cursor:pointer;" title="<?php echo htmlspecialchars($hm['description'] ?? '', ENT_QUOTES, 'UTF-8'); ?>">
+                                        <input type="checkbox" name="hrms_perms[]" value="<?php echo htmlspecialchars($hk, ENT_QUOTES, 'UTF-8'); ?>" class="pm-hrms-perm" data-key="<?php echo htmlspecialchars($hk, ENT_QUOTES, 'UTF-8'); ?>" style="margin-top:2px;accent-color:var(--accent);" <?php echo ($reopen_edit_admin_modal && in_array($hk, $form_ea_hrms_perms, true)) ? 'checked' : ''; ?>>
+                                        <span>
+                                            <strong><?php echo htmlspecialchars($hm['label'], ENT_QUOTES, 'UTF-8'); ?></strong>
+                                            <?php if (!empty($hm['sensitive'])): ?><span style="font-size:.65rem;background:#fee2e2;color:#991b1b;padding:1px 5px;border-radius:4px;margin-left:3px;">Sensitive</span><?php endif; ?>
+                                        </span>
+                                    </label>
+                                <?php endforeach; ?>
+                            </div>
+                        </div>
+                    <?php endforeach; ?>
                 </div>
                 <label style="display:inline-flex;align-items:center;gap:8px;font-size:.84rem;font-weight:700;background:var(--green-soft);color:var(--green-ink);border-radius:50px;padding:7px 16px;cursor:pointer;margin-bottom:10px;">
                     <input type="checkbox" name="perm_all" value="1" id="pm-all" onchange="toggleAll(this, 'pm-perms')" style="width:16px;height:16px;accent-color:var(--green-ink);">
@@ -1442,6 +1560,17 @@ function populateAndOpenPermsModal(a) {
     document.querySelectorAll('.pm-perm').forEach(c => {
         c.checked = granted.includes(c.dataset.key);
         c.disabled = isAll;
+    });
+
+    const isSuper = ((a.role || '') === 'super_admin');
+    const hrmsGranted = Array.isArray(a.hrms_permissions) ? a.hrms_permissions : [];
+    const hrmsSuperNote = document.getElementById('pm-hrms-super-note');
+    if (hrmsSuperNote) {
+        hrmsSuperNote.style.display = isSuper ? 'block' : 'none';
+    }
+    document.querySelectorAll('.pm-hrms-perm').forEach(c => {
+        c.checked = isSuper ? true : hrmsGranted.includes(c.dataset.key);
+        c.disabled = isSuper;
     });
 
     openModal('perms-modal');

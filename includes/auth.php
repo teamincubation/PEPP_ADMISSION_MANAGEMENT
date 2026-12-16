@@ -47,6 +47,7 @@ if (!headers_sent()) {
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/activity_logger.php';
 require_once __DIR__ . '/student_auth.php';
+require_once __DIR__ . '/hrms/hrms_auth.php';
 
 $GLOBALS['ADMIN_PAGES'] = [
     'dashboard'     => ['Dashboard',               'fa-gauge-high'],
@@ -95,25 +96,38 @@ $GLOBALS['ADMIN_PAGES'] = [
     'pepp-updates-settings'    => ['PEPP Updates Settings',    'fa-sliders'],
 ];
 
-/* ── Does the multi-admin system exist yet? (graceful pre-migration mode) ── */
+/* ── Does the multi-admin system exist yet? (three-state fail-closed probe) ── */
+if (!function_exists('admins_table_existence_state')) {
+    function admins_table_existence_state($pdo): ?bool {
+        if (!($pdo instanceof PDO)) {
+            return null;
+        }
+        if (function_exists('pepp_probe_table_exists')) {
+            return pepp_probe_table_exists($pdo, 'admins');
+        }
+        static $existsByConn = [];
+        $oid = spl_object_id($pdo);
+        if (array_key_exists($oid, $existsByConn)) {
+            return $existsByConn[$oid];
+        }
+        try {
+            $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+            if ($driver === 'sqlite') {
+                $exists = (bool)$pdo->query("SELECT name FROM sqlite_master WHERE type='table' AND name='admins'")->fetchColumn();
+            } else {
+                $exists = (bool)$pdo->query("SHOW TABLES LIKE 'admins'")->fetchColumn();
+            }
+            $existsByConn[$oid] = $exists;
+            return $exists;
+        } catch (Throwable $e) {
+            error_log('admins_table_existence_state failed: ' . $e->getMessage());
+            return null;
+        }
+    }
+}
 if (!function_exists('admins_table_exists')) {
     function admins_table_exists($pdo) {
-        if ($pdo instanceof PDO && function_exists('pepp_table_exists')) {
-            return pepp_table_exists($pdo, 'admins');
-        }
-        static $exists = null;
-        if ($exists === null) {
-            try {
-                $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
-                if ($driver === 'sqlite') {
-                    $exists = (bool)$pdo->query("SELECT name FROM sqlite_master WHERE type='table' AND name='admins'")->fetchColumn();
-                } else {
-                    $exists = (bool)$pdo->query("SHOW TABLES LIKE 'admins'")->fetchColumn();
-                }
-            }
-            catch (Exception $e) { $exists = false; }
-        }
-        return $exists;
+        return admins_table_existence_state($pdo) === true;
     }
 }
 function ensure_credential_visibility_column($pdo) {
@@ -340,6 +354,7 @@ function log_admin_activity($pdo, $admin, $type, $details = '', $ip = null, $loc
     elseif (in_array($low_page, ['course-management.php', 'faculties.php', 'studyplans.php', 'student-study-reports.php', 'assessment-results.php', 'studyplan-designer.php', 'studyplan-chapters.php'], true)) $module = 'Academics';
     elseif (in_array($low_page, ['settings.php'], true)) $module = 'Settings';
     elseif (in_array($low_page, ['admin-management.php', 'employee-management.php', 'admin-activity.php', 'reports.php', 'email-reports.php'], true)) $module = 'Admin Panel';
+    elseif (strpos($low_page, 'hrms-') === 0 || strpos($low_page, 'my-') === 0) $module = 'HRMS';
 
     log_activity_event($pdo, [
         'admin_username' => $admin,
@@ -370,12 +385,15 @@ if (isset($_GET['logout'])) {
     exit();
 }
 
+$__pepp_is_api_req = (str_contains(str_replace('\\', '/', $_SERVER['SCRIPT_NAME'] ?? ''), '/api/')
+    || (isset($_SERVER['HTTP_ACCEPT']) && str_contains(strtolower((string)$_SERVER['HTTP_ACCEPT']), 'application/json')));
+
 /* ── Require login ──────────────────────────────────────────────────────── */
 if (!defined('PEPP_STUDENT_PORTAL')) {
     if (!isset($_SESSION['admin_logged_in']) || $_SESSION['admin_logged_in'] !== true) {
-        if (PHP_SAPI !== 'cli' && empty($_SERVER['HTTP_X_TESTING_MODE'])) {
-            if (str_contains($_SERVER['SCRIPT_NAME'] ?? '', '/api/') || (isset($_SERVER['HTTP_ACCEPT']) && str_contains($_SERVER['HTTP_ACCEPT'], 'application/json'))) {
-                header('Content-Type: application/json');
+        if (PHP_SAPI !== 'cli') {
+            if ($__pepp_is_api_req) {
+                header('Content-Type: application/json; charset=UTF-8');
                 http_response_code(401);
                 echo json_encode(['success' => false, 'message' => 'Unauthorized access']);
                 exit();
@@ -389,14 +407,20 @@ if (!defined('PEPP_STUDENT_PORTAL')) {
 $admin_username = $_SESSION['admin_username'] ?? 'Admin';
 
 /* ── Load the live admin record (role / permissions / status) ───────────── */
-$admin_role  = 'super_admin';   // legacy single-admin mode default
-$admin_perms = 'ALL';
+// Fail closed on every error or missing table path — never grant super_admin / ALL implicitly.
+$admin_role  = '';
+$admin_perms = '';
 $admin_credential_visibility = 'visible';
 $admin_credential_visibility_scopes = '';
+$admin_row = null;
 
 if (isset($_SESSION['admin_logged_in']) && $_SESSION['admin_logged_in'] === true) {
     global $pdo;
-    if (isset($pdo) && $pdo instanceof PDO && admins_table_exists($pdo)) {
+    $adminsTableState = (isset($pdo) && $pdo instanceof PDO)
+        ? admins_table_existence_state($pdo)
+        : null;
+
+    if ($adminsTableState === true) {
         ensure_credential_visibility_column($pdo);
         try {
             $stmt = $pdo->prepare("SELECT * FROM admins WHERE username = ? LIMIT 1");
@@ -405,21 +429,68 @@ if (isset($_SESSION['admin_logged_in']) && $_SESSION['admin_logged_in'] === true
             if ($admin_row) {
                 $_SESSION['admin_id'] = $admin_row['id'];
             }
-            if (!$admin_row || $admin_row['status'] !== 'active') {
+            if (!$admin_row || ($admin_row['status'] ?? '') !== 'active') {
                 // Deactivated or removed while logged in → end the session
                 log_auto_logout($pdo, $admin_username, $_SESSION['session_ref'] ?? null, 'Account inactive or removed');
                 session_unset(); session_destroy();
-                if (PHP_SAPI !== 'cli' && empty($_SERVER['HTTP_X_TESTING_MODE'])) {
+                if (PHP_SAPI !== 'cli') {
+                    if ($__pepp_is_api_req) {
+                        if (!headers_sent()) {
+                            header('Content-Type: application/json; charset=UTF-8');
+                            http_response_code(401);
+                        }
+                        echo json_encode(['success' => false, 'message' => 'Account inactive or removed', 'expired' => true]);
+                        exit();
+                    }
                     header('Location: login.php?expired=1');
                     exit();
                 }
+            } else {
+                $admin_role  = $admin_row['role'] ?? 'admin';
+                $admin_perms = (string)($admin_row['permissions'] ?? '');
+                $admin_credential_visibility = $admin_row['credential_visibility'] ?? 'visible';
+                $admin_credential_visibility_scopes = $admin_row['credential_visibility_scopes'] ?? '';
             }
-            $admin_role  = $admin_row['role'] ?? 'admin';
-            $admin_perms = (string)($admin_row['permissions'] ?? '');
-            $admin_credential_visibility = $admin_row['credential_visibility'] ?? 'visible';
-            $admin_credential_visibility_scopes = $admin_row['credential_visibility_scopes'] ?? '';
-        } catch (Exception $e) {
+        } catch (Throwable $e) {
             error_log('auth admin load: ' . $e->getMessage());
+            $admin_role  = '';
+            $admin_perms = '';
+            $admin_row   = null;
+            $_SESSION['admin_role'] = '';
+            if (PHP_SAPI !== 'cli') {
+                if (!headers_sent()) {
+                    http_response_code(503);
+                    header($__pepp_is_api_req ? 'Content-Type: application/json; charset=UTF-8' : 'Content-Type: text/plain; charset=UTF-8');
+                }
+                echo $__pepp_is_api_req
+                    ? json_encode(['success' => false, 'message' => 'Authentication service temporarily unavailable.'])
+                    : 'Authentication service temporarily unavailable. Please try again later.';
+                exit();
+            }
+        }
+    } else {
+        // Distinguish missing table (false) vs metadata query failure / missing PDO (null);
+        // BOTH fail closed without elevating to super_admin or ALL permissions.
+        $failReason = ($adminsTableState === false)
+            ? 'auth fail-closed: admins table does not exist during session check.'
+            : 'auth fail-closed: admins table metadata probe failed or PDO unavailable.';
+        error_log($failReason);
+        $admin_role  = '';
+        $admin_perms = '';
+        $admin_row   = null;
+        $_SESSION['admin_role'] = '';
+        if (PHP_SAPI !== 'cli') {
+            if (!headers_sent()) {
+                http_response_code(503);
+                header($__pepp_is_api_req ? 'Content-Type: application/json; charset=UTF-8' : 'Content-Type: text/plain; charset=UTF-8');
+            }
+            $clientMsg = ($adminsTableState === false)
+                ? 'Authentication configuration unavailable.'
+                : 'Authentication service temporarily unavailable.';
+            echo $__pepp_is_api_req
+                ? json_encode(['success' => false, 'message' => $clientMsg])
+                : ($clientMsg . ' Please try again later.');
+            exit();
         }
     }
 }
@@ -455,6 +526,7 @@ if (isset($_SESSION['admin_logged_in']) && $_SESSION['admin_logged_in'] === true
             elseif (in_array($low_page, ['course-management.php', 'faculties.php', 'studyplans.php', 'student-study-reports.php', 'assessment-results.php', 'studyplan-designer.php', 'studyplan-chapters.php'], true)) $cur_sec = 'Academics';
             elseif (in_array($low_page, ['settings.php'], true)) $cur_sec = 'Settings';
             elseif (in_array($low_page, ['admin-management.php', 'employee-management.php', 'admin-activity.php', 'reports.php', 'email-reports.php'], true)) $cur_sec = 'Admin Panel';
+            elseif (strpos($low_page, 'hrms-') === 0 || strpos($low_page, 'my-') === 0) $cur_sec = 'HRMS';
 
             // Log page view & presence only on normal page loads (not AJAX/API; api/heartbeat.php updates presence directly)
             $is_ajax = (!empty($_SERVER['HTTP_X_REQUESTED_WITH']) && strtolower($_SERVER['HTTP_X_REQUESTED_WITH']) === 'xmlhttprequest')
@@ -485,7 +557,15 @@ if (isset($_SESSION['admin_logged_in']) && $_SESSION['admin_logged_in'] === true
                 'Automatically logged out after ' . round($timeout / 60) . ' minutes of inactivity');
             session_unset();
             session_destroy();
-            if (PHP_SAPI !== 'cli' && empty($_SERVER['HTTP_X_TESTING_MODE'])) {
+            if (PHP_SAPI !== 'cli') {
+                if ($__pepp_is_api_req) {
+                    if (!headers_sent()) {
+                        header('Content-Type: application/json; charset=UTF-8');
+                        http_response_code(401);
+                    }
+                    echo json_encode(['success' => false, 'message' => 'Session expired due to inactivity', 'expired' => true]);
+                    exit();
+                }
                 header('Location: login.php?expired=1');
                 exit();
             }
@@ -494,38 +574,59 @@ if (isset($_SESSION['admin_logged_in']) && $_SESSION['admin_logged_in'] === true
     }
 }
 
-// Server-side action check blocks to prevent unauthorized actions
-if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
-    $post_action = strtolower($_POST['action'] ?? '');
+$__pepp_deny_action = static function (string $message) use ($__pepp_is_api_req): void {
+    if ($__pepp_is_api_req) {
+        if (!headers_sent()) {
+            header('Content-Type: application/json; charset=UTF-8');
+        }
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => $message], JSON_UNESCAPED_UNICODE);
+        exit();
+    }
+    if (!headers_sent() && PHP_SAPI !== 'cli') {
+        http_response_code(403);
+    }
+    die("<div style='color:#ef4444; font-family:sans-serif; text-align:center; margin-top:50px; padding:20px; border:1px solid #fca5a5; background:#fef2f2; border-radius:12px; max-width:500px; margin-left:auto; margin-right:auto;'><h3>Access Denied</h3><p>" . htmlspecialchars($message, ENT_QUOTES, 'UTF-8') . "</p></div>");
+};
+
+// Server-side action check blocks to prevent unauthorized actions (narrowly exempts eligible MY ATTENDANCE self-service)
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && !hrms_is_self_service_exempt($pdo ?? null)) {
+    $post_action = is_string($_POST['action'] ?? null) ? strtolower($_POST['action']) : '';
 
     // Allow self-account updates (like change_password)
     if ($post_action !== 'change_password') {
         // Check Delete
-        if (!can_admin_delete()) {
+        if (!can_admin_delete()
+            && !(function_exists('hrms_is_authorized_attendance_reject_action') && hrms_is_authorized_attendance_reject_action($post_action, $pdo ?? null))) {
             if (strpos($post_action, 'delete') !== false ||
                 strpos($post_action, 'remove') !== false ||
                 strpos($post_action, 'reject') !== false ||
                 strpos($post_action, 'cancel') !== false ||
                 strpos($post_action, 'purge') !== false) {
 
-                die("<div style='color:#ef4444; font-family:sans-serif; text-align:center; margin-top:50px; padding:20px; border:1px solid #fca5a5; background:#fef2f2; border-radius:12px; max-width:500px; margin-left:auto; margin-right:auto;'><h3>Access Denied</h3><p>You do not have permission to delete records.</p></div>");
+                $__pepp_deny_action('You do not have permission to delete records.');
             }
         }
 
-        // Check Export
-        if (!can_admin_export()) {
+        // Check Export (exempt Holiday CSV import/template and authorized HRMS report exports)
+        if (!can_admin_export()
+            && !(function_exists('hrms_is_holiday_import_action') && hrms_is_holiday_import_action($post_action, $pdo ?? null))
+            && !(function_exists('hrms_is_authorized_attendance_export_action') && hrms_is_authorized_attendance_export_action($post_action, $pdo ?? null))) {
             if (strpos($post_action, 'export') !== false ||
                 strpos($post_action, 'download') !== false ||
                 strpos($post_action, 'csv') !== false ||
                 strpos($post_action, 'excel') !== false ||
                 strpos($post_action, 'report') !== false) {
 
-                die("<div style='color:#ef4444; font-family:sans-serif; text-align:center; margin-top:50px; padding:20px; border:1px solid #fca5a5; background:#fef2f2; border-radius:12px; max-width:500px; margin-left:auto; margin-right:auto;'><h3>Access Denied</h3><p>You do not have permission to export data.</p></div>");
+                $__pepp_deny_action('You do not have permission to export data.');
             }
         }
 
-        // Check Edit / Create
-        if (!can_admin_edit()) {
+        // Check Edit / Create (allow explicit HRMS Settings & Attendance routes, plus authorized HRMS exports)
+        if (!can_admin_edit()
+            && !(function_exists('hrms_is_authorized_settings_route') && hrms_is_authorized_settings_route($pdo ?? null))
+            && !(function_exists('hrms_is_authorized_attendance_edit_route') && hrms_is_authorized_attendance_edit_route($pdo ?? null))
+            && !(function_exists('hrms_is_authorized_attendance_export_action') && hrms_is_authorized_attendance_export_action($post_action, $pdo ?? null))) {
             // Block any modifications except search or details viewing
             if ($post_action !== '' &&
                 $post_action !== 'search' &&
@@ -533,33 +634,36 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
                 strpos($post_action, 'load') === false &&
                 strpos($post_action, 'view') === false) {
 
-                die("<div style='color:#ef4444; font-family:sans-serif; text-align:center; margin-top:50px; padding:20px; border:1px solid #fca5a5; background:#fef2f2; border-radius:12px; max-width:500px; margin-left:auto; margin-right:auto;'><h3>Access Denied</h3><p>You do not have permission to edit or create records.</p></div>");
+                $__pepp_deny_action('You do not have permission to edit or create records.');
             }
         }
     }
 }
 
 // Check GET exports and deletions
-if (isset($_GET['action'])) {
+if (isset($_GET['action']) && is_string($_GET['action']) && !hrms_is_self_service_exempt($pdo ?? null)) {
     $get_action = strtolower($_GET['action']);
-    if (!can_admin_export()) {
+    if (!can_admin_export()
+        && !(function_exists('hrms_is_holiday_import_action') && hrms_is_holiday_import_action($get_action, $pdo ?? null))
+        && !(function_exists('hrms_is_authorized_attendance_export_action') && hrms_is_authorized_attendance_export_action($get_action, $pdo ?? null))) {
         if (strpos($get_action, 'export') !== false ||
             strpos($get_action, 'download') !== false ||
             strpos($get_action, 'csv') !== false ||
             strpos($get_action, 'excel') !== false ||
             strpos($get_action, 'report') !== false) {
 
-            die("<div style='color:#ef4444; font-family:sans-serif; text-align:center; margin-top:50px; padding:20px; border:1px solid #fca5a5; background:#fef2f2; border-radius:12px; max-width:500px; margin-left:auto; margin-right:auto;'><h3>Access Denied</h3><p>You do not have permission to export data.</p></div>");
+            $__pepp_deny_action('You do not have permission to export data.');
         }
     }
-    if (!can_admin_delete()) {
+    if (!can_admin_delete()
+        && !(function_exists('hrms_is_authorized_attendance_reject_action') && hrms_is_authorized_attendance_reject_action($get_action, $pdo ?? null))) {
         if (strpos($get_action, 'delete') !== false ||
             strpos($get_action, 'remove') !== false ||
             strpos($get_action, 'reject') !== false ||
             strpos($get_action, 'cancel') !== false ||
             strpos($get_action, 'purge') !== false) {
 
-            die("<div style='color:#ef4444; font-family:sans-serif; text-align:center; margin-top:50px; padding:20px; border:1px solid #fca5a5; background:#fef2f2; border-radius:12px; max-width:500px; margin-left:auto; margin-right:auto;'><h3>Access Denied</h3><p>You do not have permission to delete records.</p></div>");
+            $__pepp_deny_action('You do not have permission to delete records.');
         }
     }
 }
@@ -578,16 +682,28 @@ function is_super_admin() {
     return ($_SESSION['admin_role'] ?? '') === 'super_admin';
 }
 function can_access($page_key) {
-    global $admin_perms;
+    global $admin_perms, $admin_row;
+    if (function_exists('hrms_can_access_nav_key')) {
+        $hrmsDecision = hrms_can_access_nav_key((string)$page_key, $GLOBALS['pdo'] ?? null);
+        if ($hrmsDecision !== null) {
+            return $hrmsDecision;
+        }
+    }
+    if (!is_admin_logged_in()) {
+        return false;
+    }
     if ($page_key === 'communication' || $page_key === 'email-reports' || $page_key === 'mentor-reports') {
         return is_super_admin();
     }
     if (is_super_admin()) return true;
-    if (trim($admin_perms) === 'ALL') return true;
+    $effPerms = (is_array($admin_row) && array_key_exists('permissions', $admin_row) && (int)($admin_row['id'] ?? 0) === (int)($_SESSION['admin_id'] ?? -1))
+        ? (string)$admin_row['permissions']
+        : (string)$admin_perms;
+    if (trim($effPerms) === 'ALL') return true;
 
-    $perms = is_array($decoded = json_decode($admin_perms, true))
+    $perms = is_array($decoded = json_decode($effPerms, true))
         ? $decoded
-        : array_map('trim', explode(',', $admin_perms));
+        : array_map('trim', explode(',', $effPerms));
     if (($page_key === 'whatsapp-inbox' || $page_key === 'whatsapp-marketing-templates') && in_array('communication', $perms, true)) {
         return true;
     }
@@ -597,8 +713,14 @@ function can_access($page_key) {
     return in_array($page_key, $perms, true);
 }
 function get_first_accessible_page_url() {
-    global $admin_perms;
-    if (is_super_admin() || trim($admin_perms) === 'ALL') {
+    global $admin_perms, $admin_row;
+    if (!is_admin_logged_in()) {
+        return 'login.php';
+    }
+    $effPerms = (is_array($admin_row) && array_key_exists('permissions', $admin_row) && (int)($admin_row['id'] ?? 0) === (int)($_SESSION['admin_id'] ?? -1))
+        ? (string)$admin_row['permissions']
+        : (string)$admin_perms;
+    if (is_super_admin() || trim($effPerms) === 'ALL') {
         return 'dashboard.php';
     }
     $page_urls = [
@@ -637,10 +759,25 @@ function get_first_accessible_page_url() {
         'email-campaigns' => 'email-campaigns.php',
         'pepp-updates'  => 'pepp-updates.php',
     ];
-    $perms = array_map('trim', explode(',', $admin_perms));
+    $decoded = json_decode($effPerms, true);
+    $perms = is_array($decoded)
+        ? array_values(array_filter(array_map(static function ($v): string {
+            return is_scalar($v) ? trim((string)$v) : '';
+        }, $decoded), static function (string $s): bool {
+            return $s !== '';
+        }))
+        : array_values(array_filter(array_map('trim', explode(',', $effPerms)), static function (string $s): bool {
+            return $s !== '';
+        }));
     foreach ($page_urls as $key => $url) {
-        if (in_array($key, $perms, true)) {
+        if (in_array($key, $perms, true) && can_access($key)) {
             return $url;
+        }
+    }
+    if (function_exists('hrms_first_accessible_url')) {
+        $hrmsLanding = hrms_first_accessible_url($GLOBALS['pdo'] ?? null);
+        if ($hrmsLanding !== null) {
+            return $hrmsLanding;
         }
     }
     return 'dashboard.php';
@@ -848,13 +985,21 @@ function csrf_token()  { return $_SESSION['csrf_token']; }
 function csrf_field()  { return '<input type="hidden" name="csrf_token" value="' . htmlspecialchars($_SESSION['csrf_token']) . '">'; }
 function csrf_verify() {
     $t = $_POST['csrf_token'] ?? $_SERVER['HTTP_X_CSRF_TOKEN'] ?? '';
-    return hash_equals($_SESSION['csrf_token'] ?? '', $t);
+    $expected = $_SESSION['csrf_token'] ?? '';
+    if (!is_string($t) || $t === '' || !is_string($expected) || $expected === '') {
+        return false;
+    }
+    return hash_equals($expected, $t);
 }
 function verify_csrf_token(?string $token = null): bool {
     if ($token === null || $token === '') {
         return csrf_verify();
     }
-    return hash_equals($_SESSION['csrf_token'] ?? '', (string)$token);
+    $expected = $_SESSION['csrf_token'] ?? '';
+    if (!is_string($expected) || $expected === '') {
+        return false;
+    }
+    return hash_equals($expected, (string)$token);
 }
 function verify_csrf(): bool {
     return csrf_verify();

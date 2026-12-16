@@ -4,7 +4,24 @@
  * Only admins whose google_email (or email) matches the Google account, and
  * who are active, are allowed in. No self-registration.
  */
-session_start();
+if (session_status() === PHP_SESSION_NONE) {
+    if (!session_save_path()) {
+        $sessDir = sys_get_temp_dir() . '/php_sessions';
+        if (!is_dir($sessDir)) @mkdir($sessDir, 0777, true);
+        if (is_dir($sessDir)) session_save_path($sessDir);
+    }
+    $isSecure = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+             || (!empty($_SERVER['SERVER_PORT']) && (int)$_SERVER['SERVER_PORT'] === 443);
+    session_set_cookie_params([
+        'lifetime' => 0,
+        'path'     => '/',
+        'domain'   => '',
+        'secure'   => $isSecure,
+        'httponly' => true,
+        'samesite' => 'Lax',
+    ]);
+    session_start();
+}
 require_once 'config/database.php';
 require_once 'config/google_oauth.php';
 
@@ -76,6 +93,8 @@ session_regenerate_id(true);
 $_SESSION['admin_logged_in'] = true;
 $_SESSION['admin_username']  = $admin['username'];
 $_SESSION['admin_role']      = $admin['role'];
+$_SESSION['admin_id']        = (int)$admin['id'];
+$_SESSION['session_ref']     = bin2hex(random_bytes(16));
 $_SESSION['login_time']      = time();
 $_SESSION['last_activity']   = time();
 $_SESSION['login_attempts']  = 0;
@@ -97,5 +116,27 @@ try {
         ->execute([$admin['username'], 'Signed in with Google (' . ($admin['role'] === 'super_admin' ? 'Super Admin' : 'Admin') . ')', $ip, $location, substr($_SERVER['HTTP_USER_AGENT'] ?? '', 0, 255)]);
 } catch (Exception $e) { error_log('google login log: ' . $e->getMessage()); }
 
-header('Location: dashboard.php');
+$redirect = 'dashboard.php';
+if (($admin['role'] ?? '') !== 'super_admin' && trim((string)($admin['permissions'] ?? '')) !== 'ALL') {
+    $rawGPerms = (string)($admin['permissions'] ?? '');
+    $gPerms = is_array($gDec = json_decode($rawGPerms, true))
+        ? array_values(array_filter(array_map(static function ($v): string {
+            return is_scalar($v) ? trim((string)$v) : '';
+        }, $gDec), static function (string $s): bool {
+            return $s !== '';
+        }))
+        : array_values(array_filter(array_map('trim', explode(',', $rawGPerms)), static function (string $s): bool {
+            return $s !== '';
+        }));
+    if (!in_array('dashboard', $gPerms, true) && is_file(__DIR__ . '/includes/hrms/hrms_auth.php')) {
+        require_once __DIR__ . '/includes/hrms/hrms_auth.php';
+        if (function_exists('hrms_first_accessible_url')) {
+            $hrmsUrl = hrms_first_accessible_url($pdo);
+            if ($hrmsUrl !== null) {
+                $redirect = $hrmsUrl;
+            }
+        }
+    }
+}
+header('Location: ' . $redirect);
 exit();
