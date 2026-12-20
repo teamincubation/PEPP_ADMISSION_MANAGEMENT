@@ -536,6 +536,11 @@ function render_nav_item($key, $active_page, $nav_data) {
         case 'invoices':
             echo '<a class="nav-item ' . nav_active('invoices', $active_page) . '" href="invoices.php"><i class="fas fa-file-invoice"></i> Invoices</a>';
             break;
+        case 'fee-reconciliation':
+            if (is_super_admin() || can_access('fee-reconciliation') || (function_exists('can_admin_manage_course_fees') && can_admin_manage_course_fees())) {
+                echo '<a class="nav-item ' . nav_active('fee-reconciliation', $active_page) . '" href="fee-reconciliation.php"><i class="fas fa-scale-balanced"></i> Fee Reconciliation</a>';
+            }
+            break;
         case 'communication':
             echo '<a class="nav-item ' . nav_active('communication', $active_page) . '" href="communication-dashboard.php"><i class="fas fa-network-wired"></i> Communication Engine</a>';
             break;
@@ -710,7 +715,7 @@ $default_sidebar = [
         'id' => 'payments',
         'title' => 'Payments',
         'icon' => 'fas fa-money-bill-wave',
-        'items' => ['installments', 'invoices', 'communication', 'whatsapp-marketing-templates', 'whatsapp']
+        'items' => ['installments', 'invoices', 'fee-reconciliation', 'communication', 'whatsapp-marketing-templates', 'whatsapp']
     ],
     [
         'id' => 'academics',

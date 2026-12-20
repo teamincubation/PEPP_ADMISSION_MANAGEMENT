@@ -157,6 +157,16 @@ function render_invoice_pdf(array $inv, $account = '') {
     $pdf->text($L, 78, 9, date('d-m-Y, H:i', strtotime($inv['created_at'] ?? 'now')) . ' hrs', false, 'R', $W);
     $pdf->text($L, 70, 15, $isGst ? 'Payment Invoice' : 'Payment Receipt', true, 'C', $W);
 
+    $invStatus = (string)($inv['status'] ?? 'active');
+    if ($invStatus !== 'active') {
+        $stampLabel = ($invStatus === 'credit_note_adjusted')
+            ? 'CREDIT NOTE ADJUSTED' . (!empty($inv['credit_note_ref']) ? ' (Ref: ' . $inv['credit_note_ref'] . ')' : '')
+            : 'VOIDED / CANCELLED (ARCHIVED RECORD)';
+        $pdf->fillRect($L, 96, $W, 18, 0.99, 0.92, 0.92);
+        $pdf->rect($L, 96, $W, 18, 0.8);
+        $pdf->text($L, 100, 8.5, $stampLabel, true, 'C', $W);
+    }
+
     $y = 118;
     $pdf->text($L, $y, 11.5, 'PEPP Learning', true, 'C', $W); $y += 14;
     $pdf->text($L, $y, 9.5, 'Labinc Education Pvt. Ltd.', false, 'C', $W); $y += 12;

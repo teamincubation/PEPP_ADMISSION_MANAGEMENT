@@ -49,9 +49,19 @@ function fill_student_template($pdo, $template, $student) {
     };
 
     $collected = (float)($student['paid_amount'] ?? 0) + $inst_paid;
-    $payable   = (float)($student['total_fee'] ?? 0);
+    if (($student['status'] ?? '') === 'approved') {
+        $payable = (float)($student['total_fee'] ?? 0);
+    } elseif (isset($student['course_fee_snapshot']) && $student['course_fee_snapshot'] !== null && $student['course_fee_snapshot'] !== '') {
+        $payable = max(0.0, (float)$student['course_fee_snapshot'] - (float)($student['coupon_discount'] ?? 0));
+    } else {
+        $payable = (float)($student['total_fee'] ?? 0);
+    }
     $balance   = max(0, $payable - $collected);
-    $course_fee = $payable + (float)($student['discount_amount'] ?? 0);
+    if (isset($student['course_fee_snapshot']) && $student['course_fee_snapshot'] !== null && $student['course_fee_snapshot'] !== '') {
+        $course_fee = (float)$student['course_fee_snapshot'];
+    } else {
+        $course_fee = $payable + (float)($student['discount_amount'] ?? 0);
+    }
 
     $map = [];
     foreach ($student as $col => $val) {

@@ -2,6 +2,7 @@
 require_once 'includes/auth.php';
 require_permission('marketing');
 require_once 'includes/referral_helper.php';
+require_once 'includes/fee_service.php';
 require_once 'includes/peppian_notify.php';
 require_once 'includes/file_helper.php';
 
@@ -11,24 +12,27 @@ if (isset($_GET['get_joinees'])) {
     $referee_id = (int)$_GET['get_joinees'];
     $joinees = [];
     try {
+        $hasSnapCols = pepp_fee_column_exists($pdo, 'users', 'course_fee_snapshot');
+        $extraCols = $hasSnapCols ? ', u.course_id, u.course_fee_snapshot, u.fee_review_required' : '';
         $stmt = $pdo->prepare("
-            SELECT 
-                re.student_name, 
-                u.user_id, 
-                u.pepp_course, 
-                u.payment_plan, 
-                COALESCE(u.paid_amount, 0) AS reg_paid, 
-                COALESCE(u.total_fee, 0) AS total_fee,
-                pc.total_fee AS course_fee,
+            SELECT
+                re.student_name,
+                u.user_id,
+                u.pepp_course,
+                u.pepp_academic_year,
+                u.status,
+                u.payment_plan,
+                COALESCE(u.paid_amount, 0) AS paid_amount,
+                u.total_fee,
                 COALESCE(u.discount_amount, 0) AS discount_amount,
-                COALESCE(inst.paid_sum, 0) AS inst_paid
+                COALESCE(u.coupon_discount, 0) AS coupon_discount,
+                COALESCE(inst.paid_sum, 0) AS inst_paid{$extraCols}
             FROM referral_earnings re
             LEFT JOIN users u ON u.user_id = re.user_id
-            LEFT JOIN pepp_courses pc ON pc.course_name = u.pepp_course
             LEFT JOIN (
-                SELECT user_id, SUM(COALESCE(paid_amount, amount)) AS paid_sum 
-                FROM instalment_details 
-                WHERE status IN ('approved', 'paid') 
+                SELECT user_id, SUM(COALESCE(paid_amount, amount)) AS paid_sum
+                FROM instalment_details
+                WHERE status IN ('approved', 'paid')
                 GROUP BY user_id
             ) inst ON inst.user_id = u.user_id
             WHERE re.referee_id = ?
@@ -36,18 +40,17 @@ if (isset($_GET['get_joinees'])) {
         $stmt->execute([$referee_id]);
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
         foreach ($rows as $row) {
-            $net_payable = (float)$row['total_fee'] > 0
-                ? (float)$row['total_fee']
-                : max(0, (float)($row['course_fee'] ?? 0) - (float)$row['discount_amount']);
-            $paid = (float)$row['reg_paid'] + (float)$row['inst_paid'];
-            $due = max(0, $net_payable - $paid);
-            
+            $paidPaise = pepp_rupees_to_paise($row['paid_amount'] ?? 0) + pepp_rupees_to_paise($row['inst_paid'] ?? 0);
+            $fin = pepp_resolve_student_financials($pdo, $row, []);
+            $netPaise = $fin['net_payable_paise'] !== null ? $fin['net_payable_paise'] : 0;
+            $duePaise = max(0, $netPaise - $paidPaise);
+
             $joinees[] = [
                 'student_name' => $row['student_name'] ?: 'N/A',
                 'course' => $row['pepp_course'] ?: 'N/A',
                 'payment_plan' => ucfirst($row['payment_plan'] ?: 'N/A'),
-                'paid_amount' => $paid,
-                'due_amount' => $due
+                'paid_amount' => pepp_paise_to_rupees($paidPaise),
+                'due_amount' => pepp_paise_to_rupees($duePaise),
             ];
         }
     } catch (Exception $e) {
@@ -245,16 +248,44 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $restrict_alumni, $restrict_non_alumni, $assigned_emails, $visibility
                     ];
                     $cid = (int)($_POST['coupon_id'] ?? 0);
+                    $savedCouponId = 0;
                     if ($cid) {
                         $pdo->prepare("UPDATE coupons SET code=?, description=?, discount_type=?, discount_value=?, max_discount=?, scope_year=?, scope_course=?, usage_limit=?, per_user_once=?, start_date=?, end_date=?, status=?, restrict_alumni=?, restrict_non_alumni=?, assigned_emails=?, visibility=? WHERE id=?")
                             ->execute(array_merge($data, [$cid]));
+                        $savedCouponId = $cid;
                         $success_message = 'Coupon updated.';
                     } else {
                         try {
                             $pdo->prepare("INSERT INTO coupons (code, description, discount_type, discount_value, max_discount, scope_year, scope_course, usage_limit, per_user_once, start_date, end_date, status, restrict_alumni, restrict_non_alumni, assigned_emails, visibility, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NOW())")
                                 ->execute(array_merge($data, [$admin_username]));
+                            $savedCouponId = (int)$pdo->lastInsertId();
                             $success_message = 'Coupon created.';
                         } catch (Exception $e) { $error_message = 'That coupon code already exists.'; }
+                    }
+                    // Sync normalized coupon_course_scopes by course_id so course renames never break coupon scoping
+                    if ($savedCouponId > 0 && pepp_fee_table_exists($pdo, 'coupon_course_scopes')) {
+                        try {
+                            $pdo->prepare("DELETE FROM coupon_course_scopes WHERE coupon_id = ?")->execute([$savedCouponId]);
+                            if (!empty($scope_course_str)) {
+                                $scopeNames = array_filter(array_map('trim', explode(',', $scope_course_str)));
+                                $scopeYr = $data[5]; // scope_year
+                                $insScope = $pdo->prepare("INSERT IGNORE INTO coupon_course_scopes (coupon_id, course_id) VALUES (?, ?)");
+                                foreach ($scopeNames as $sn) {
+                                    if ($scopeYr) {
+                                        $cMatch = $pdo->prepare("SELECT id FROM pepp_courses WHERE course_name = ? AND (academic_year = ? OR academic_year = 'All years')");
+                                        $cMatch->execute([$sn, $scopeYr]);
+                                    } else {
+                                        $cMatch = $pdo->prepare("SELECT id FROM pepp_courses WHERE course_name = ?");
+                                        $cMatch->execute([$sn]);
+                                    }
+                                    foreach ($cMatch->fetchAll(PDO::FETCH_COLUMN) as $matchedCid) {
+                                        $insScope->execute([$savedCouponId, (int)$matchedCid]);
+                                    }
+                                }
+                            }
+                        } catch (Throwable $scEx) {
+                            error_log('coupon_course_scopes sync: ' . $scEx->getMessage());
+                        }
                     }
                     log_admin_activity($pdo, $admin_username, 'coupon_saved', "Coupon {$code} saved");
                     try { marketing_flag($pdo, 'coupon', 'Coupon ' . $code . ' saved'); } catch (Exception $e) {}

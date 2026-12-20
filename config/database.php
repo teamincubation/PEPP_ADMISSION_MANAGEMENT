@@ -25,6 +25,14 @@ if (!defined('INVOICE_HMAC_SECRET')) {
 if (!defined('BIRTHDAY_CLAIM_HMAC_SECRET')) {
     define('BIRTHDAY_CLAIM_HMAC_SECRET', getenv('BIRTHDAY_CLAIM_HMAC_SECRET') ?: 'CHANGE_ME_BIRTHDAY');
 }
+if (!defined('FEE_QUOTE_HMAC_SECRET')) {
+    define(
+        'FEE_QUOTE_HMAC_SECRET',
+        defined('PEPP_FEE_QUOTE_HMAC_SECRET')
+            ? PEPP_FEE_QUOTE_HMAC_SECRET
+            : (getenv('FEE_QUOTE_HMAC_SECRET') ?: 'CHANGE_ME_FEE_QUOTE')
+    );
+}
 
 // Centralized Version-Aware Schema Migration Constants & Per-PDO Metadata Caches
 if (!defined('PEPP_DB_SCHEMA_VERSION')) {
@@ -46,6 +54,7 @@ if (!function_exists('pepp_get_admin_setting')) {
                 'sidebar_menu_config',
                 'sidebar_auto_collapse',
                 'ld_schema_version',
+                'course_fee_protection_ui_enabled',
             ];
             foreach ($preloadKeys as $pk) {
                 $GLOBALS['_pepp_settings_cache'][$oid][$pk] = null;

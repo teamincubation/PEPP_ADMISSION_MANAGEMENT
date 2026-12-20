@@ -11,6 +11,12 @@ header('Access-Control-Allow-Headers: Content-Type');
 
 // Load authentication and session
 require_once '../includes/auth.php';
+require_once '../includes/fee_service.php';
+if (!can_access('students') && !can_access('approvals') && !can_access('installments')) {
+    http_response_code(403);
+    echo json_encode(['success' => false, 'message' => 'Access Denied: Student viewing permission required.']);
+    exit;
+}
 
 try {
     require_once '../config/database.php';
@@ -64,19 +70,14 @@ try {
         exit;
     }
     
-    $course_details = null;
-    if (!empty($student['pepp_course'])) {
-        try {
-            $courseTableCheck = $pdo->query("SHOW TABLES LIKE 'pepp_courses'");
-            if ($courseTableCheck->rowCount() > 0) {
-                $courseStmt = $pdo->prepare("SELECT * FROM pepp_courses WHERE course_name = ? OR course_code = ?");
-                $courseStmt->execute([$student['pepp_course'], $student['pepp_course']]);
-                $course_details = $courseStmt->fetch(PDO::FETCH_ASSOC);
-            }
-        } catch (Exception $courseError) {
-            error_log("Course query error: " . $courseError->getMessage());
-        }
-    }
+    $course_details = pepp_resolve_course(
+        $pdo,
+        isset($student['course_id']) && $student['course_id'] !== null ? (int)$student['course_id'] : null,
+        (string)($student['pepp_course'] ?? ''),
+        (string)($student['pepp_academic_year'] ?? '')
+    );
+    $fin = pepp_resolve_student_financials($pdo, $student);
+    $finMasked = is_credential_restricted('financials');
     
     $response_data = [
         'success' => true,
@@ -127,11 +128,14 @@ try {
             'course_access_provided' => $student['course_access_provided'] ?? 'no',
             'course_access' => $student['course_access_provided'] ?? 'no',
             
-            // Fee Details - Use course details if available
-            'total_fee' => floatval($course_details['total_fee'] ?? $student['total_fee'] ?? 0),
-            'course_fee' => floatval($course_details['total_fee'] ?? $student['total_fee'] ?? 0),
-            'paid_amount' => floatval($student['paid_amount'] ?? 0),
-            'discount_amount' => floatval($student['discount_amount'] ?? 0),
+            // Authoritative Fee Details — locked enrolled fee & net payable (NEVER overwritten by live catalogue!)
+            'total_fee' => $finMasked ? null : ($fin['net_payable'] !== null ? (float)$fin['net_payable'] : 0.0),
+            'course_fee' => $finMasked ? null : ($fin['enrolled_gross_fee'] !== null ? (float)$fin['enrolled_gross_fee'] : ($fin['net_payable'] !== null ? (float)$fin['net_payable'] : 0.0)),
+            'enrolled_gross_fee' => $finMasked ? null : $fin['enrolled_gross_fee'],
+            'catalogue_course_fee' => $finMasked ? null : $fin['catalogue_course_fee'],
+            'fee_review_required' => (bool)$fin['fee_review_required'],
+            'paid_amount' => $finMasked ? null : floatval($student['paid_amount'] ?? 0),
+            'discount_amount' => $finMasked ? null : floatval($student['discount_amount'] ?? 0),
             'payment_mode' => $student['payment_mode'] ?? 'Online',
             'payment_status' => $student['status'] === 'approved' ? 'Paid' : 'Pending',
             'payment_plan' => $student['payment_plan'] ?? 'One Time',

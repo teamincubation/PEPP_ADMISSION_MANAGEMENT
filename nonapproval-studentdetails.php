@@ -1,6 +1,7 @@
 <?php
 require_once 'includes/auth.php';
 require_once 'config/database.php';
+require_once 'includes/fee_service.php';
 if (!can_access('approvals') && !can_access('students') && !can_access('onboarding') && !can_access('installments')) {
     require_permission('approvals');
 }
@@ -91,10 +92,67 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
 
             if ($set) {
+                $courseChanged = in_array('pepp_course', $changed, true) || in_array('pepp_academic_year', $changed, true);
+                $hasSnapshotSchema = pepp_fee_column_exists($pdo, 'users', 'course_fee_snapshot');
+                $newCourseRow = null;
+                $oldSnapPaise = ($hasSnapshotSchema && isset($student['course_fee_snapshot']) && $student['course_fee_snapshot'] !== null && $student['course_fee_snapshot'] !== '')
+                    ? pepp_rupees_to_paise($student['course_fee_snapshot'])
+                    : null;
+                $newSnapPaise = $oldSnapPaise;
+
+                if ($courseChanged && $hasSnapshotSchema) {
+                    $targetCourseName = trim((string)($_POST['pepp_course'] ?? $student['pepp_course']));
+                    $targetYear       = trim((string)($_POST['pepp_academic_year'] ?? $student['pepp_academic_year']));
+                    $newCourseRow     = pepp_resolve_course($pdo, null, $targetCourseName, $targetYear);
+                    $feePolicy        = $_POST['fee_change_policy'] ?? '';
+                    $policyReason     = trim((string)($_POST['course_change_reason'] ?? ''));
+
+                    if (!in_array($feePolicy, ['keep_locked_fee', 'relock_to_new_course_catalogue'], true)) {
+                        throw new RuntimeException('Changing course or academic year before approval requires choosing whether to keep the locked fee or re-lock to the new course catalogue fee.');
+                    }
+                    if (mb_strlen($policyReason) < 5) {
+                        throw new RuntimeException('Please provide a reason (at least 5 characters) when changing course or academic year before approval.');
+                    }
+
+                    $set[]  = 'course_id = ?';
+                    $vals[] = $newCourseRow ? (int)$newCourseRow['id'] : null;
+
+                    if ($feePolicy === 'relock_to_new_course_catalogue') {
+                        if (!$newCourseRow) {
+                            throw new RuntimeException('Could not resolve the new course in the catalogue to re-lock its fee.');
+                        }
+                        $newSnapPaise = pepp_rupees_to_paise($newCourseRow['total_fee']);
+                        $set[]  = 'course_fee_snapshot = ?';
+                        $vals[] = pepp_paise_to_decimal_str($newSnapPaise);
+                        $set[]  = 'course_fee_locked_at = ' . pepp_fee_now_sql($pdo);
+                        $set[]  = 'course_fee_source = ?';
+                        $vals[] = 'admin_revision';
+                        $set[]  = 'fee_review_required = 0';
+                        $set[]  = 'fee_review_reason = NULL';
+                        $changed[] = 'course_fee_snapshot';
+                    }
+                }
+
+                $pdo->beginTransaction();
                 $vals[] = $student_id;
                 $stmt = $pdo->prepare("UPDATE users SET " . implode(', ', $set) . " WHERE user_id = ?");
                 $stmt->execute($vals);
-                
+
+                if ($courseChanged && $hasSnapshotSchema) {
+                    pepp_insert_student_fee_revision($pdo, [
+                        'user_id'                 => $student_id,
+                        'revision_type'           => 'pending_course_change',
+                        'old_course_id'           => $student['course_id'] ?? null,
+                        'new_course_id'           => $newCourseRow ? (int)$newCourseRow['id'] : null,
+                        'old_course_fee_snapshot' => $oldSnapPaise,
+                        'new_course_fee_snapshot' => $newSnapPaise,
+                        'reason'                  => trim((string)($_POST['course_change_reason'] ?? 'Pending course/year updated')) . ' [Policy: ' . ($_POST['fee_change_policy'] ?? '') . ']',
+                        'admin_id'                => $_SESSION['admin_id'] ?? null,
+                        'admin_username'          => $admin_username,
+                    ]);
+                }
+                $pdo->commit();
+
                 if (in_array('whatsapp_number', $changed, true) || in_array('whatsapp_country_code', $changed, true)) {
                     try {
                         require_once 'includes/communication/CommunicationEngine.php';
@@ -116,8 +174,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $student = $stmt->fetch();
             }
         } catch (Exception $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
             error_log('Registration edit: ' . $e->getMessage());
-            $error = 'Error updating student details: ' . $e->getMessage();
+            $error = $e->getMessage();
         }
     }
 }
@@ -130,6 +189,7 @@ try {
     $years = $pdo->query("SELECT year FROM academic_years ORDER BY start_date DESC")->fetchAll(PDO::FETCH_COLUMN);
 } catch (Exception $e) { $years = []; }
 
+$fin = pepp_resolve_student_financials($pdo, $student, []);
 $status_badge = $student['status'] === 'approved' ? 'green' : ($student['status'] === 'rejected' ? 'red' : 'amber');
 $selected_semesters = array_filter(array_map('trim', explode(',', (string)$student['remaining_semesters'])));
 $all_semesters = ['1st Semester','2nd Semester','3rd Semester','4th Semester','5th Semester','6th Semester','7th Semester','8th Semester','Already Completed','Higher Secondary Student'];
@@ -167,8 +227,28 @@ include 'includes/admin_nav.php';
 
     <!-- ── REGISTRATION PAYMENT (brought to top) ── -->
     <div class="panel">
-        <div class="panel-head"><span class="head-icon" style="background:var(--amber-soft);color:var(--amber-ink);"><i class="fas fa-wallet"></i></span><h2>Registration Payment</h2></div>
+        <div class="panel-head"><span class="head-icon" style="background:var(--amber-soft);color:var(--amber-ink);"><i class="fas fa-wallet"></i></span><h2>Registration Payment &amp; Locked Fee</h2></div>
         <div class="panel-body">
+            <div class="alert <?php echo !empty($fin['fee_unresolved']) ? 'alert-warn' : 'alert-info'; ?>" style="margin-bottom:14px;">
+                <i class="fas fa-<?php echo !empty($fin['fee_unresolved']) ? 'triangle-exclamation' : 'lock'; ?>"></i>
+                <span>
+                    <?php if (!empty($fin['fee_unresolved'])): ?>
+                        <strong>Historical Course Fee Review Required:</strong> Locked fee snapshot is currently unresolved.
+                        <?php if ($fin['catalogue_course_fee'] !== null && !is_credential_restricted('financials')): ?>
+                            Current live catalogue fee (supporting reference only — not auto-accepted): <strong><?php echo format_financial($fin['catalogue_course_fee'], 2); ?></strong>.
+                        <?php endif; ?>
+                        <?php if (!empty($fin['fee_review_reason'])): ?><br><small><?php echo e($fin['fee_review_reason']); ?></small><?php endif; ?>
+                    <?php else: ?>
+                        <strong>Locked Registration Course Fee:</strong> <?php echo format_financial($fin['enrolled_gross_fee'] ?? 0, 2); ?>
+                        <?php if (!empty($fin['course_fee_source'])): ?>
+                            <span class="badge gray" style="margin-left:6px;"><?php echo e($fin['course_fee_source']); ?></span>
+                        <?php endif; ?>
+                        <?php if (!empty($fin['historical_price_protected']) && !is_credential_restricted('financials')): ?>
+                            <span class="badge blue" style="margin-left:6px;">Current catalogue: <?php echo format_financial($fin['catalogue_course_fee'], 2); ?> (protected)</span>
+                        <?php endif; ?>
+                    <?php endif; ?>
+                </span>
+            </div>
             <div class="form-grid">
                 <div class="field"><label>Paid Amount (₹)</label>
                     <input type="number" name="paid_amount" min="0" step="0.01" value="<?php echo e($student['paid_amount']); ?>"></div>
@@ -324,6 +404,19 @@ include 'includes/admin_nav.php';
                         }
                         ?>
                     </select></div>
+                <div class="field full" id="pending-course-fee-policy-box" style="display:none; padding:12px 14px; border:1px solid var(--border); border-radius:10px; background:var(--surface);">
+                    <label style="font-weight:700; margin-bottom:6px; display:block;"><i class="fas fa-shield-halved"></i> Course / Academic Year Change — Fee Lock Policy <span class="req">*</span></label>
+                    <div style="display:flex; flex-direction:column; gap:6px; margin-bottom:10px; font-size:.84rem;">
+                        <label style="display:flex; align-items:center; gap:8px; font-weight:normal; cursor:pointer;">
+                            <input type="radio" name="fee_change_policy" value="keep_locked_fee" style="width:auto;"> Keep existing locked course fee snapshot
+                        </label>
+                        <label style="display:flex; align-items:center; gap:8px; font-weight:normal; cursor:pointer;">
+                            <input type="radio" name="fee_change_policy" value="relock_to_new_course_catalogue" style="width:auto;"> Re-lock to the newly selected course's current catalogue fee
+                        </label>
+                    </div>
+                    <label style="font-size:.8rem;">Reason for course / year change <span class="req">*</span></label>
+                    <input type="text" name="course_change_reason" id="course-change-reason" placeholder="e.g. Student requested batch switch before approval (min 5 chars)">
+                </div>
                 <div class="field full">
                     <label>Remaining Semesters</label>
                     <div style="display:flex; gap:8px; flex-wrap:wrap;">
@@ -385,10 +478,25 @@ function filterCourses() {
     });
 }
 
+const origCourseName = " . json_encode((string)($student['pepp_course'] ?? '')) . ";
+const origAcademicYear = " . json_encode((string)($student['pepp_academic_year'] ?? '')) . ";
+function toggleCourseFeePolicyBox() {
+    const box = document.getElementById('pending-course-fee-policy-box');
+    const reasonEl = document.getElementById('course-change-reason');
+    if (!box || !courseSel || !yearSel) return;
+    const changed = (courseSel.value !== origCourseName || yearSel.value !== origAcademicYear);
+    box.style.display = changed ? 'block' : 'none';
+    if (reasonEl) reasonEl.required = changed;
+    box.querySelectorAll('input[name=\"fee_change_policy\"]').forEach(r => { r.required = changed; });
+}
+if (courseSel) {
+    courseSel.addEventListener('change', toggleCourseFeePolicyBox);
+}
 if (yearSel) {
-    yearSel.addEventListener('change', filterCourses);
+    yearSel.addEventListener('change', function() { filterCourses(); toggleCourseFeePolicyBox(); });
 }
 filterCourses();
+toggleCourseFeePolicyBox();
 </script>";
 include 'includes/admin_footer.php';
 ?>

@@ -33,6 +33,7 @@ $form_ca_allow_whatsapp_chat = true;
 $form_ca_allow_phone_call = true;
 $form_ca_can_view_bank = false;
 $form_ca_can_copy_bank = false;
+$form_ca_can_manage_course_fees = false;
 $form_ca_perm_all = false;
 $form_ca_perms = [];
 $form_ca_hrms_perms = [];
@@ -56,6 +57,7 @@ $form_ea_allow_whatsapp_chat = false;
 $form_ea_allow_phone_call = true;
 $form_ea_can_view_bank = false;
 $form_ea_can_copy_bank = false;
+$form_ea_can_manage_course_fees = false;
 $form_ea_perm_all = false;
 $form_ea_perms = [];
 $form_ea_hrms_perms = [];
@@ -200,6 +202,9 @@ if (isset($_GET['action']) && $_GET['action'] === 'get_admin_details' && isset($
     header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
     header('Pragma: no-cache');
     try {
+        require_once __DIR__ . '/includes/fee_service.php';
+        $hasCourseFeePermCol = pepp_fee_column_exists($pdo, 'admins', 'can_manage_course_fees');
+        $courseFeeSelect = $hasCourseFeePermCol ? 'a.can_manage_course_fees,' : '0 AS can_manage_course_fees,';
         $admin_id = (int)$_GET['id'];
         $stmt = $pdo->prepare("
             SELECT a.id, a.username, a.full_name, a.email, a.google_email, a.phone,
@@ -208,6 +213,7 @@ if (isset($_GET['action']) && $_GET['action'] === 'get_admin_details' && isset($
                    a.can_edit, a.can_delete, a.can_export,
                    a.allow_copy_email, a.allow_whatsapp_chat, a.allow_phone_call,
                    a.can_view_bank_credentials, a.can_copy_bank_credentials,
+                   {$courseFeeSelect}
                    e.id AS linked_staff_id,
                    e.employee_id AS linked_staff_code,
                    e.full_name AS linked_staff_name
@@ -257,6 +263,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $form_ca_allow_phone_call = isset($_POST['allow_phone_call']);
                 $form_ca_can_view_bank = isset($_POST['can_view_bank_credentials']);
                 $form_ca_can_copy_bank = isset($_POST['can_copy_bank_credentials']);
+                $form_ca_can_manage_course_fees = isset($_POST['can_manage_course_fees']);
                 $form_ca_perm_all = isset($_POST['perm_all']);
                 $form_ca_perms = (array)($_POST['perms'] ?? []);
                 $form_ca_hrms_perms = array_values(array_filter(array_map('trim', (array)($_POST['hrms_perms'] ?? []))));
@@ -315,31 +322,62 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 }
 
                                 $scopes = implode(',', $form_ca_cred_scopes);
-                                $stmt_ins = $pdo->prepare("
-                                    INSERT INTO admins (username, password_hash, full_name, email, google_email, phone, role, admin_type, permissions, status, credential_visibility, credential_visibility_scopes, can_edit, can_delete, can_export, allow_copy_email, allow_whatsapp_chat, allow_phone_call, can_view_bank_credentials, can_copy_bank_credentials, created_by, created_at)
-                                    VALUES (?, ?, ?, ?, ?, ?, 'admin', ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
-                                ");
-                                $stmt_ins->execute([
-                                    $form_ca_username,
-                                    password_hash($form_ca_password, PASSWORD_DEFAULT),
-                                    $form_ca_full_name ?: null,
-                                    $form_ca_email ?: null,
-                                    ($form_ca_google_email ?: $form_ca_email) ?: null,
-                                    $form_ca_phone ?: null,
-                                    $form_ca_admin_type,
-                                    $perms,
-                                    $form_ca_cred_vis,
-                                    $scopes,
-                                    $form_ca_can_edit ? 1 : 0,
-                                    $form_ca_can_delete ? 1 : 0,
-                                    $form_ca_can_export ? 1 : 0,
-                                    $form_ca_allow_copy_email ? 1 : 0,
-                                    $form_ca_allow_whatsapp_chat ? 1 : 0,
-                                    $form_ca_allow_phone_call ? 1 : 0,
-                                    $form_ca_can_view_bank ? 1 : 0,
-                                    $form_ca_can_copy_bank ? 1 : 0,
-                                    $admin_username
-                                ]);
+                                require_once __DIR__ . '/includes/fee_service.php';
+                                $hasCourseFeePermCol = pepp_fee_column_exists($pdo, 'admins', 'can_manage_course_fees');
+                                if ($hasCourseFeePermCol) {
+                                    $stmt_ins = $pdo->prepare("
+                                        INSERT INTO admins (username, password_hash, full_name, email, google_email, phone, role, admin_type, permissions, status, credential_visibility, credential_visibility_scopes, can_edit, can_delete, can_export, allow_copy_email, allow_whatsapp_chat, allow_phone_call, can_view_bank_credentials, can_copy_bank_credentials, can_manage_course_fees, created_by, created_at)
+                                        VALUES (?, ?, ?, ?, ?, ?, 'admin', ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+                                    ");
+                                    $stmt_ins->execute([
+                                        $form_ca_username,
+                                        password_hash($form_ca_password, PASSWORD_DEFAULT),
+                                        $form_ca_full_name ?: null,
+                                        $form_ca_email ?: null,
+                                        ($form_ca_google_email ?: $form_ca_email) ?: null,
+                                        $form_ca_phone ?: null,
+                                        $form_ca_admin_type,
+                                        $perms,
+                                        $form_ca_cred_vis,
+                                        $scopes,
+                                        $form_ca_can_edit ? 1 : 0,
+                                        $form_ca_can_delete ? 1 : 0,
+                                        $form_ca_can_export ? 1 : 0,
+                                        $form_ca_allow_copy_email ? 1 : 0,
+                                        $form_ca_allow_whatsapp_chat ? 1 : 0,
+                                        $form_ca_allow_phone_call ? 1 : 0,
+                                        $form_ca_can_view_bank ? 1 : 0,
+                                        $form_ca_can_copy_bank ? 1 : 0,
+                                        $form_ca_can_manage_course_fees ? 1 : 0,
+                                        $admin_username
+                                    ]);
+                                } else {
+                                    $stmt_ins = $pdo->prepare("
+                                        INSERT INTO admins (username, password_hash, full_name, email, google_email, phone, role, admin_type, permissions, status, credential_visibility, credential_visibility_scopes, can_edit, can_delete, can_export, allow_copy_email, allow_whatsapp_chat, allow_phone_call, can_view_bank_credentials, can_copy_bank_credentials, created_by, created_at)
+                                        VALUES (?, ?, ?, ?, ?, ?, 'admin', ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+                                    ");
+                                    $stmt_ins->execute([
+                                        $form_ca_username,
+                                        password_hash($form_ca_password, PASSWORD_DEFAULT),
+                                        $form_ca_full_name ?: null,
+                                        $form_ca_email ?: null,
+                                        ($form_ca_google_email ?: $form_ca_email) ?: null,
+                                        $form_ca_phone ?: null,
+                                        $form_ca_admin_type,
+                                        $perms,
+                                        $form_ca_cred_vis,
+                                        $scopes,
+                                        $form_ca_can_edit ? 1 : 0,
+                                        $form_ca_can_delete ? 1 : 0,
+                                        $form_ca_can_export ? 1 : 0,
+                                        $form_ca_allow_copy_email ? 1 : 0,
+                                        $form_ca_allow_whatsapp_chat ? 1 : 0,
+                                        $form_ca_allow_phone_call ? 1 : 0,
+                                        $form_ca_can_view_bank ? 1 : 0,
+                                        $form_ca_can_copy_bank ? 1 : 0,
+                                        $admin_username
+                                    ]);
+                                }
                                 $new_admin_id = (int)$pdo->lastInsertId();
 
                                 if ($form_ca_employee_id > 0) {
@@ -396,6 +434,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 $form_ca_allow_phone_call = true;
                                 $form_ca_can_view_bank = false;
                                 $form_ca_can_copy_bank = false;
+                                $form_ca_can_manage_course_fees = false;
                                 $form_ca_perm_all = false;
                                 $form_ca_perms = [];
                                 $form_ca_hrms_perms = [];
@@ -441,6 +480,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $allow_phone_call = isset($_POST['allow_phone_call']) ? 1 : 0;
                     $can_view_bank = isset($_POST['can_view_bank_credentials']) ? 1 : 0;
                     $can_copy_bank = isset($_POST['can_copy_bank_credentials']) ? 1 : 0;
+                    $can_manage_course_fees = isset($_POST['can_manage_course_fees']) ? 1 : 0;
                     $form_ea_hrms_perms = array_values(array_filter(array_map('trim', (array)($_POST['hrms_perms'] ?? []))));
 
                     if ($perms === '') {
@@ -464,6 +504,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $form_ea_allow_phone_call = (bool)$allow_phone_call;
                         $form_ea_can_view_bank = (bool)$can_view_bank;
                         $form_ea_can_copy_bank = (bool)$can_copy_bank;
+                        $form_ea_can_manage_course_fees = (bool)$can_manage_course_fees;
                         $form_ea_perm_all = isset($_POST['perm_all']);
                         $form_ea_perms = (array)($_POST['perms'] ?? []);
                     } elseif ($email !== '' && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
@@ -487,6 +528,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $form_ea_allow_phone_call = (bool)$allow_phone_call;
                         $form_ea_can_view_bank = (bool)$can_view_bank;
                         $form_ea_can_copy_bank = (bool)$can_copy_bank;
+                        $form_ea_can_manage_course_fees = (bool)$can_manage_course_fees;
                         $form_ea_perm_all = isset($_POST['perm_all']);
                         $form_ea_perms = (array)($_POST['perms'] ?? []);
                     } else {
@@ -495,12 +537,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             $pdo->beginTransaction();
                         }
                         try {
-                            $pdo->prepare("UPDATE admins SET permissions = ?, full_name = ?, email = ?, google_email = ?, phone = ?, admin_type = ?, credential_visibility = ?, credential_visibility_scopes = ?, can_edit = ?, can_delete = ?, can_export = ?, allow_copy_email = ?, allow_whatsapp_chat = ?, allow_phone_call = ?, can_view_bank_credentials = ?, can_copy_bank_credentials = ? WHERE id = ?")
-                                ->execute([$perms, $name, $email ?: null, ($gemail ?: $email) ?: null, $phone ?: null, $admin_type_upd, $cred_vis, $scopes, $can_edit, $can_delete, $can_export, $allow_copy_email, $allow_whatsapp_chat, $allow_phone_call, $can_view_bank, $can_copy_bank, $id]);
+                            require_once __DIR__ . '/includes/fee_service.php';
+                            $hasCourseFeePermCol = pepp_fee_column_exists($pdo, 'admins', 'can_manage_course_fees');
+                            if ($hasCourseFeePermCol) {
+                                $pdo->prepare("UPDATE admins SET permissions = ?, full_name = ?, email = ?, google_email = ?, phone = ?, admin_type = ?, credential_visibility = ?, credential_visibility_scopes = ?, can_edit = ?, can_delete = ?, can_export = ?, allow_copy_email = ?, allow_whatsapp_chat = ?, allow_phone_call = ?, can_view_bank_credentials = ?, can_copy_bank_credentials = ?, can_manage_course_fees = ? WHERE id = ?")
+                                    ->execute([$perms, $name, $email ?: null, ($gemail ?: $email) ?: null, $phone ?: null, $admin_type_upd, $cred_vis, $scopes, $can_edit, $can_delete, $can_export, $allow_copy_email, $allow_whatsapp_chat, $allow_phone_call, $can_view_bank, $can_copy_bank, $can_manage_course_fees, $id]);
+                            } else {
+                                $pdo->prepare("UPDATE admins SET permissions = ?, full_name = ?, email = ?, google_email = ?, phone = ?, admin_type = ?, credential_visibility = ?, credential_visibility_scopes = ?, can_edit = ?, can_delete = ?, can_export = ?, allow_copy_email = ?, allow_whatsapp_chat = ?, allow_phone_call = ?, can_view_bank_credentials = ?, can_copy_bank_credentials = ? WHERE id = ?")
+                                    ->execute([$perms, $name, $email ?: null, ($gemail ?: $email) ?: null, $phone ?: null, $admin_type_upd, $cred_vis, $scopes, $can_edit, $can_delete, $can_export, $allow_copy_email, $allow_whatsapp_chat, $allow_phone_call, $can_view_bank, $can_copy_bank, $id]);
+                            }
                             if (function_exists('hrms_save_admin_permissions')) {
                                 hrms_save_admin_permissions($pdo, (int)$id, $form_ea_hrms_perms, (int)($_SESSION['admin_id'] ?? 0), $admin_username);
                             }
-                            log_admin_activity($pdo, $admin_username, 'permissions_changed', "Access, bank permissions and visibility for \"{$target['username']}\" updated.");
+                            log_admin_activity($pdo, $admin_username, 'permissions_changed', "Access, bank permissions, course-fee authority (" . ($can_manage_course_fees ? 'allowed' : 'restricted') . ") and visibility for \"{$target['username']}\" updated.");
                             if ($ownTx) {
                                 $pdo->commit();
                             }
@@ -766,6 +815,13 @@ include 'includes/admin_nav.php';
                                     <span class="badge gray" style="font-size:0.62rem;" title="Bank Access: Restricted"><i class="fas fa-building-columns"></i> Bank: Restricted</span>
                                 <?php endif; ?>
                             </div>
+                            <div style="margin-top:3px;">
+                                <?php if (!empty($a['can_manage_course_fees'])): ?>
+                                    <span class="badge green" style="font-size:0.62rem;" title="Delegated authority to modify catalogue course fees"><i class="fas fa-indian-rupee-sign"></i> Course Fees: Delegated</span>
+                                <?php else: ?>
+                                    <span class="badge gray" style="font-size:0.62rem;" title="Catalogue fee changes restricted to Super Admin"><i class="fas fa-lock"></i> Course Fees: Protected</span>
+                                <?php endif; ?>
+                            </div>
                         <?php endif; ?>
                     </td>
                     <td style="max-width:280px;">
@@ -1010,6 +1066,19 @@ include 'includes/admin_nav.php';
                             </label>
                         </div>
                     </div>
+
+                    <!-- 13b. Catalogue Course Fee Authority (OD-CF-6) -->
+                    <div class="field full" style="margin-top:-4px; margin-bottom:8px;">
+                        <label style="margin-bottom:6px; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+                            <span>Catalogue Course Fee Authority</span>
+                            <span style="font-size:.7rem; background:var(--amber-soft,#fef3c7); color:var(--amber-ink,#92400e); border-radius:999px; padding:2px 8px; font-weight:600;">Never auto-granted by Courses or Full Access</span>
+                        </label>
+                        <div style="display:flex; gap:12px; flex-wrap:wrap; background:var(--surface,#fafaf9); border:1px solid var(--border,#e7e5e4); padding:8px 12px; border-radius:8px;">
+                            <label style="display:inline-flex; align-items:center; gap:6px; font-weight:normal; cursor:pointer;">
+                                <input type="checkbox" name="can_manage_course_fees" value="1" style="width:16px; height:16px; accent-color:var(--accent);" <?php echo $form_ca_can_manage_course_fees ? 'checked' : ''; ?>> Allow Catalogue Course Fee Changes (for future registrations only)
+                            </label>
+                        </div>
+                    </div>
                 </div>
 
                 <!-- 12b. Granular HRMS & Attendance Permissions (Independent of Legacy ALL) -->
@@ -1180,6 +1249,17 @@ include 'includes/admin_nav.php';
                             </label>
                             <label style="display:inline-flex; align-items:center; gap:6px; font-weight:normal; cursor:pointer;">
                                 <input type="checkbox" name="can_copy_bank_credentials" value="1" id="pm-can-copy-bank" style="width:16px; height:16px; accent-color:var(--accent);"> Allow Copy Bank Credentials
+                            </label>
+                        </div>
+                    </div>
+                    <div class="field" style="grid-column: span 2; margin-top:-4px; margin-bottom:12px;">
+                        <label style="margin-bottom:6px; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+                            <span>Catalogue Course Fee Authority</span>
+                            <span style="font-size:.7rem; background:var(--amber-soft,#fef3c7); color:var(--amber-ink,#92400e); border-radius:999px; padding:2px 8px; font-weight:600;">Independent of Courses / ALL</span>
+                        </label>
+                        <div style="display:flex; gap:12px; flex-wrap:wrap; background:var(--surface,#fafaf9); border:1px solid var(--border,#e7e5e4); padding:8px 12px; border-radius:8px;">
+                            <label style="display:inline-flex; align-items:center; gap:6px; font-weight:normal; cursor:pointer;">
+                                <input type="checkbox" name="can_manage_course_fees" value="1" id="pm-can-manage-course-fees" style="width:16px; height:16px; accent-color:var(--accent);"> Allow Catalogue Course Fee Changes (future registrations only; individual student fee overrides remain Super Admin only)
                             </label>
                         </div>
                     </div>
@@ -1547,6 +1627,7 @@ function populateAndOpenPermsModal(a) {
     if (document.getElementById('pm-allow-phone-call')) document.getElementById('pm-allow-phone-call').checked = (parseInt(a.allow_phone_call ?? 1) === 1);
     if (document.getElementById('pm-can-view-bank')) document.getElementById('pm-can-view-bank').checked = (parseInt(a.can_view_bank_credentials ?? 0) === 1);
     if (document.getElementById('pm-can-copy-bank')) document.getElementById('pm-can-copy-bank').checked = (parseInt(a.can_copy_bank_credentials ?? 0) === 1);
+    if (document.getElementById('pm-can-manage-course-fees')) document.getElementById('pm-can-manage-course-fees').checked = (parseInt(a.can_manage_course_fees ?? 0) === 1);
 
     document.getElementById('pm-admin-type').value = a.admin_type || 'erp_admin';
     document.getElementById('pm-username').textContent = a.username;

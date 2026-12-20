@@ -60,6 +60,7 @@ $GLOBALS['ADMIN_PAGES'] = [
     'whatsapp-inbox'=> ['WhatsApp Inbox',          'fa-whatsapp'],
     'whatsapp-marketing-templates' => ['WhatsApp Templates', 'fa-message'],
     'invoices'      => ['Invoices',                'fa-file-invoice'],
+    'fee-reconciliation' => ['Fee Reconciliation', 'fa-scale-balanced'],
     'communication' => ['Communication Engine',    'fa-network-wired'],
     'email-campaigns' => ['Email Campaigns',       'fa-envelope-circle-check'],
     'email-reports' => ['Email Reports',           'fa-envelope-open-text'],
@@ -307,6 +308,44 @@ if (!function_exists('can_copy_bank_credentials')) {
     function can_copy_bank_credentials() {
         return can_admin_copy_bank_credentials();
     }
+}
+
+/**
+ * Dedicated catalogue course fee management authority (OD-CF-6).
+ * Default allowed ONLY for super_admin; explicitly delegatable per admin via
+ * admins.can_manage_course_fees = 1. NEVER implicitly granted by `courses` or `ALL`,
+ * and automatically blocked if the admin has restricted financials visibility or cannot edit.
+ */
+function can_admin_manage_course_fees(): bool {
+    global $admin_role, $admin_row, $admin_username, $pdo;
+    if (($admin_role ?? '') === 'super_admin' || (function_exists('is_super_admin') && is_super_admin())) {
+        return true;
+    }
+    if (function_exists('can_admin_edit') && !can_admin_edit()) {
+        return false;
+    }
+    if (function_exists('is_credential_restricted') && is_credential_restricted('financials')) {
+        return false;
+    }
+    if (is_array($admin_row) && array_key_exists('can_manage_course_fees', $admin_row)) {
+        return (int)$admin_row['can_manage_course_fees'] === 1;
+    }
+    if (!empty($admin_username) && isset($pdo) && $pdo instanceof PDO) {
+        try {
+            $stmt = $pdo->prepare("SELECT can_manage_course_fees, role FROM admins WHERE username = ? LIMIT 1");
+            $stmt->execute([$admin_username]);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            if ($row) {
+                if (($row['role'] ?? '') === 'super_admin') {
+                    return true;
+                }
+                return (int)($row['can_manage_course_fees'] ?? 0) === 1;
+            }
+        } catch (Throwable $e) {
+            return false;
+        }
+    }
+    return false;
 }
 
 /**

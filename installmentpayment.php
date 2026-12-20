@@ -44,13 +44,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     
     if ($email && $date_of_birth) {
         try {
-            // Get student details with course information for all matching records
+            // Get student details (1 row per enrollment — no unscoped pepp_courses JOIN!)
             $stmt = $pdo->prepare("
-                SELECT u.*, 
-                       pc.course_name as course_display_name,
-                       pc.total_fee as course_total_fee
+                SELECT u.*,
+                       u.pepp_course as course_display_name,
+                       u.total_fee as course_total_fee
                 FROM users u
-                LEFT JOIN pepp_courses pc ON u.pepp_course = pc.course_name
                 WHERE u.email = ? AND u.date_of_birth = ? AND u.status = 'approved'
             ");
             $stmt->execute([$email, $date_of_birth]);
@@ -110,12 +109,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         try {
             // Verify selected user_id is correct and belongs to the approved email + dob combination
             $stmt = $pdo->prepare("
-                SELECT u.*, 
-                       pc.course_name as course_display_name,
-                       pc.total_fee as course_total_fee
+                SELECT u.*,
+                       u.pepp_course as course_display_name,
+                       u.total_fee as course_total_fee
                 FROM users u
-                LEFT JOIN pepp_courses pc ON u.pepp_course = pc.course_name
                 WHERE u.user_id = ? AND u.email = ? AND u.date_of_birth = ? AND u.status = 'approved'
+                LIMIT 1
             ");
             $stmt->execute([$user_id, $email, $date_of_birth]);
             $student_data = $stmt->fetch();
@@ -147,11 +146,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                 } else {
                     // Fetch matching students again to display selection in case of error
                     $stmt = $pdo->prepare("
-                        SELECT u.*, 
-                               pc.course_name as course_display_name,
-                               pc.total_fee as course_total_fee
+                        SELECT u.*,
+                               u.pepp_course as course_display_name,
+                               u.total_fee as course_total_fee
                         FROM users u
-                        LEFT JOIN pepp_courses pc ON u.pepp_course = pc.course_name
                         WHERE u.email = ? AND u.date_of_birth = ? AND u.status = 'approved'
                     ");
                     $stmt->execute([$email, $date_of_birth]);
@@ -173,11 +171,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         // Fetch matching students again to display selection
         try {
             $stmt = $pdo->prepare("
-                SELECT u.*, 
-                       pc.course_name as course_display_name,
-                       pc.total_fee as course_total_fee
+                SELECT u.*,
+                       u.pepp_course as course_display_name,
+                       u.total_fee as course_total_fee
                 FROM users u
-                LEFT JOIN pepp_courses pc ON u.pepp_course = pc.course_name
                 WHERE u.email = ? AND u.date_of_birth = ? AND u.status = 'approved'
             ");
             $stmt->execute([$email, $date_of_birth]);
@@ -279,12 +276,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
             // Get student and installment data again for the payment form
             if ($user_id) {
                 $stmt = $pdo->prepare("
-                    SELECT u.*, 
-                           pc.course_name as course_display_name,
-                           pc.total_fee as course_total_fee
+                    SELECT u.*,
+                           u.pepp_course as course_display_name,
+                           u.total_fee as course_total_fee
                     FROM users u
-                    LEFT JOIN pepp_courses pc ON u.pepp_course = pc.course_name
                     WHERE u.user_id = ?
+                    LIMIT 1
                 ");
                 $stmt->execute([$user_id]);
                 $student_data = $stmt->fetch();
@@ -316,12 +313,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
         // Get student and installment data again for the payment form
         if ($user_id) {
             $stmt = $pdo->prepare("
-                SELECT u.*, 
-                       pc.course_name as course_display_name,
-                       pc.total_fee as course_total_fee
+                SELECT u.*,
+                       u.pepp_course as course_display_name,
+                       u.total_fee as course_total_fee
                 FROM users u
-                LEFT JOIN pepp_courses pc ON u.pepp_course = pc.course_name
                 WHERE u.user_id = ?
+                LIMIT 1
             ");
             $stmt->execute([$user_id]);
             $student_data = $stmt->fetch();
@@ -354,12 +351,12 @@ if ($step === 'payment' && isset($_GET['user_id'])) {
     
     // Get student details
     $stmt = $pdo->prepare("
-        SELECT u.*, 
-               pc.course_name as course_display_name,
-               pc.total_fee as course_total_fee
+        SELECT u.*,
+               u.pepp_course as course_display_name,
+               u.total_fee as course_total_fee
         FROM users u
-        LEFT JOIN pepp_courses pc ON u.pepp_course = pc.course_name
         WHERE u.user_id = ?
+        LIMIT 1
     ");
     $stmt->execute([$user_id]);
     $student_data = $stmt->fetch();
@@ -1064,12 +1061,13 @@ if ($step === 'payment' && isset($_GET['user_id'])) {
                             </div>
                             <div class="info-item">
                                 <?php
-                                $total_paid = (float)$student_data['paid_amount'];
+                                $total_paid_paise = (int)round(((float)$student_data['paid_amount']) * 100);
                                 try {
-                                    $stmt_paid = $pdo->prepare("SELECT COALESCE(SUM(amount), 0) FROM instalment_details WHERE user_id = ? AND status IN ('approved','paid')");
+                                    $stmt_paid = $pdo->prepare("SELECT COALESCE(SUM(COALESCE(paid_amount, amount)), 0) FROM instalment_details WHERE user_id = ? AND status IN ('approved','paid')");
                                     $stmt_paid->execute([$student_data['user_id']]);
-                                    $total_paid += (float)$stmt_paid->fetchColumn();
+                                    $total_paid_paise += (int)round(((float)$stmt_paid->fetchColumn()) * 100);
                                 } catch (Exception $e) {}
+                                $total_paid = round($total_paid_paise / 100, 2);
                                 ?>
                                 <span class="info-label">Total Paid Amount</span>
                                 <span class="info-value">₹<?php echo number_format($total_paid, 2); ?></span>

@@ -4,6 +4,7 @@ require_once 'config/database.php';
 require_permission('add-student');
 require_once 'includes/invoice_helper.php';
 require_once 'includes/file_helper.php';
+require_once 'includes/fee_service.php';
 
 /* Admin manually adds an already-approved student.
    Fixes vs old version:
@@ -48,55 +49,165 @@ function insert_student($pdo, array $d, $admin_username, $photo = null, $screens
     $stmt->execute([$d['whatsapp_number'], $d['pepp_course'], $d['pepp_academic_year']]);
     if ($stmt->fetchColumn() > 0) throw new Exception("WhatsApp number {$d['whatsapp_number']} is already registered for this course in {$d['pepp_academic_year']}.");
 
-    // Fee from the course catalogue
-    $stmt = $pdo->prepare("SELECT total_fee FROM pepp_courses WHERE course_name = ? LIMIT 1");
-    $stmt->execute([$d['pepp_course']]);
-    $course_fee = (float)($stmt->fetchColumn() ?: 0);
-    $discount   = (float)($d['discount_amount'] ?? 0);
-    $total_fee  = max(0, $course_fee - $discount);
+    // Canonical course resolution by (course_name, academic_year) with 'All years' fallback — NEVER unscoped LIMIT 1
+    $resolvedCourse = pepp_resolve_course($pdo, !empty($d['course_id']) ? (int)$d['course_id'] : null, (string)$d['pepp_course'], (string)$d['pepp_academic_year']);
+    if (!$resolvedCourse) {
+        throw new Exception("Course \"{$d['pepp_course']}\" was not found for academic year {$d['pepp_academic_year']}.");
+    }
+
+    $hasCustomBase = !empty($d['custom_gross_fee_enabled']) && function_exists('is_super_admin') && is_super_admin();
+    if ($hasCustomBase) {
+        $grossFeePaise = pepp_parse_non_negative_paise($d['custom_gross_fee'] ?? null, 'Custom agreed gross fee');
+        if (mb_strlen(trim((string)($d['custom_gross_fee_reason'] ?? ''))) < 5) {
+            throw new Exception('A reason (at least 5 characters) is mandatory when overriding the catalogue fee on manual enrollment.');
+        }
+    } else {
+        $grossFeePaise = pepp_rupees_to_paise($resolvedCourse['total_fee']);
+    }
+
+    $discountPaise = pepp_parse_non_negative_paise($d['discount_amount'] ?? 0, 'Discount amount');
+    if ($discountPaise > $grossFeePaise) {
+        throw new Exception('Discount cannot exceed the enrolled gross course fee (' . pepp_format_paise_inr($grossFeePaise, true) . ').');
+    }
+    $totalFeePaise = max(0, $grossFeePaise - $discountPaise);
+    $paidPaise     = pepp_parse_non_negative_paise($d['paid_amount'] ?? 0, 'Paid amount');
+    $remainingPaise = max(0, $totalFeePaise - $paidPaise);
+
+    // Exact integer-paise installment schedule verification (OD-CF-5)
+    $cleanInstallments = [];
+    if ($d['payment_plan'] !== 'One Time') {
+        $scheduledPaise = 0;
+        $prevDue = null;
+        foreach ((array)($d['installments'] ?? []) as $n => $row) {
+            $amtPaise = pepp_parse_non_negative_paise($row['amount'] ?? 0, "Installment #{$n} amount");
+            $dueDate  = trim((string)($row['due_date'] ?? ''));
+            if ($remainingPaise > 0 && $amtPaise < 100) {
+                throw new Exception("Installment #{$n} amount must be at least ₹1.00.");
+            }
+            if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $dueDate)) {
+                throw new Exception("A valid due date is required for installment #{$n}.");
+            }
+            if ($prevDue !== null && $dueDate < $prevDue) {
+                throw new Exception("Due date for installment #{$n} cannot be earlier than the previous installment.");
+            }
+            $prevDue = $dueDate;
+            $scheduledPaise += $amtPaise;
+            $cleanInstallments[$n] = ['paise' => $amtPaise, 'due_date' => $dueDate];
+        }
+        if ($scheduledPaise !== $remainingPaise) {
+            throw new Exception(
+                'Scheduled installments (' . pepp_format_paise_inr($scheduledPaise, true) .
+                ') must exactly equal the remaining balance (' . pepp_format_paise_inr($remainingPaise, true) . ').'
+            );
+        }
+    }
+
+    $discount  = pepp_paise_to_decimal_str($discountPaise);
+    $total_fee = pepp_paise_to_decimal_str($totalFeePaise);
+    $paid_dec  = pepp_paise_to_decimal_str($paidPaise);
+    $snap_dec  = pepp_paise_to_decimal_str($grossFeePaise);
+    $feeSource = $d['fee_source'] ?? ($hasCustomBase ? 'admin_revision' : 'manual_add');
+    $nowSql    = pepp_fee_now_sql($pdo);
+    $hasSnapSchema = pepp_fee_column_exists($pdo, 'users', 'course_fee_snapshot');
 
     $user_id = gen_user_id($pdo);
     $phone   = $d['mobile_number'] !== '' ? $d['mobile_number'] : $d['whatsapp_number'];
 
     $pdo->beginTransaction();
     try {
-        $stmt = $pdo->prepare("
-            INSERT INTO users (
-                name, gender, date_of_birth, whatsapp_country_code, whatsapp_number,
-                mobile_same_as_whatsapp, mobile_number, emergency_contact, email,
-                college_school, course, university_board, remaining_semesters,
-                postal_address, postal_pincode, state, district, place_post_office,
-                pepp_course, pepp_academic_year, paid_amount, paid_date,
-                payment_screenshot, user_photo, instagram_id, how_know_pepp, terms_agreed,
-                user_id, ip_address, submit_datetime, status,
-                approved_by, approval_date, joined_date, payment_mode, payment_account_id,
-                discount_amount, discount_remark, payment_plan, peppkit_eligible,
-                total_fee, student_status, course_status, course_duration_date, phone,
-                created_at, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'yes',
-                      ?, ?, NOW(), 'approved',
-                      ?, NOW(), ?, ?, ?, ?, ?, ?, ?, ?, 'active', 'active', ?, ?,
-                      NOW(), NOW())
-        ");
-        $stmt->execute([
-            $d['name'], $d['gender'], $d['date_of_birth'], $d['whatsapp_country_code'], $d['whatsapp_number'],
-            $d['mobile_same_as_whatsapp'], $d['mobile_number'], $d['emergency_contact'], $d['email'],
-            $d['college_school'], $d['course'], $d['university_board'], $d['remaining_semesters'],
-            $d['postal_address'], $d['postal_pincode'], $d['state'], $d['district'], $d['place_post_office'],
-            $d['pepp_course'], $d['pepp_academic_year'], $d['paid_amount'], $d['paid_date'],
-            $screenshot, $photo, $d['instagram_id'], $d['how_know_pepp'],
-            $user_id, $_SERVER['REMOTE_ADDR'] ?? null,
-            $admin_username, $d['joined_date'], $d['payment_mode'], $d['payment_account_id'],
-            $discount, $d['discount_remark'], $d['payment_plan'], $d['peppkit_eligible'],
-            $total_fee, $d['course_duration_date'] ?: null, $phone
-        ]);
+        if ($hasSnapSchema) {
+            $stmt = $pdo->prepare("
+                INSERT INTO users (
+                    name, gender, date_of_birth, whatsapp_country_code, whatsapp_number,
+                    mobile_same_as_whatsapp, mobile_number, emergency_contact, email,
+                    college_school, course, university_board, remaining_semesters,
+                    postal_address, postal_pincode, state, district, place_post_office,
+                    pepp_course, course_id, pepp_academic_year,
+                    course_fee_snapshot, course_fee_locked_at, course_fee_source, fee_review_required,
+                    paid_amount, paid_date,
+                    payment_screenshot, user_photo, instagram_id, how_know_pepp, terms_agreed,
+                    user_id, ip_address, submit_datetime, status,
+                    approved_by, approval_date, joined_date, payment_mode, payment_account_id,
+                    discount_amount, discount_remark, payment_plan, peppkit_eligible,
+                    total_fee, student_status, course_status, course_duration_date, phone,
+                    created_at, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, ?,?,{$nowSql},?,0, ?,?,
+                          ?,?,?,?, 'yes',
+                          ?, ?, {$nowSql}, 'approved',
+                          ?, {$nowSql}, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 'active', ?, ?,
+                          {$nowSql}, {$nowSql})
+            ");
+            $stmt->execute([
+                $d['name'], $d['gender'], $d['date_of_birth'], $d['whatsapp_country_code'], $d['whatsapp_number'],
+                $d['mobile_same_as_whatsapp'], $d['mobile_number'], $d['emergency_contact'], $d['email'],
+                $d['college_school'], $d['course'], $d['university_board'], $d['remaining_semesters'],
+                $d['postal_address'], $d['postal_pincode'], $d['state'], $d['district'], $d['place_post_office'],
+                $resolvedCourse['course_name'], (int)$resolvedCourse['id'], $d['pepp_academic_year'],
+                $snap_dec, $feeSource,
+                $paid_dec, $d['paid_date'],
+                $screenshot, $photo, $d['instagram_id'], $d['how_know_pepp'],
+                $user_id, $_SERVER['REMOTE_ADDR'] ?? null,
+                $admin_username, $d['joined_date'], $d['payment_mode'], $d['payment_account_id'],
+                $discount, $d['discount_remark'], $d['payment_plan'], $d['peppkit_eligible'],
+                $total_fee, $d['course_duration_date'] ?: null, $phone
+            ]);
+        } else {
+            $stmt = $pdo->prepare("
+                INSERT INTO users (
+                    name, gender, date_of_birth, whatsapp_country_code, whatsapp_number,
+                    mobile_same_as_whatsapp, mobile_number, emergency_contact, email,
+                    college_school, course, university_board, remaining_semesters,
+                    postal_address, postal_pincode, state, district, place_post_office,
+                    pepp_course, pepp_academic_year, paid_amount, paid_date,
+                    payment_screenshot, user_photo, instagram_id, how_know_pepp, terms_agreed,
+                    user_id, ip_address, submit_datetime, status,
+                    approved_by, approval_date, joined_date, payment_mode, payment_account_id,
+                    discount_amount, discount_remark, payment_plan, peppkit_eligible,
+                    total_fee, student_status, course_status, course_duration_date, phone,
+                    created_at, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'yes',
+                          ?, ?, {$nowSql}, 'approved',
+                          ?, {$nowSql}, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 'active', ?, ?,
+                          {$nowSql}, {$nowSql})
+            ");
+            $stmt->execute([
+                $d['name'], $d['gender'], $d['date_of_birth'], $d['whatsapp_country_code'], $d['whatsapp_number'],
+                $d['mobile_same_as_whatsapp'], $d['mobile_number'], $d['emergency_contact'], $d['email'],
+                $d['college_school'], $d['course'], $d['university_board'], $d['remaining_semesters'],
+                $d['postal_address'], $d['postal_pincode'], $d['state'], $d['district'], $d['place_post_office'],
+                $resolvedCourse['course_name'], $d['pepp_academic_year'], $paid_dec, $d['paid_date'],
+                $screenshot, $photo, $d['instagram_id'], $d['how_know_pepp'],
+                $user_id, $_SERVER['REMOTE_ADDR'] ?? null,
+                $admin_username, $d['joined_date'], $d['payment_mode'], $d['payment_account_id'],
+                $discount, $d['discount_remark'], $d['payment_plan'], $d['peppkit_eligible'],
+                $total_fee, $d['course_duration_date'] ?: null, $phone
+            ]);
+        }
+
+        if ($hasCustomBase) {
+            pepp_insert_student_fee_revision($pdo, [
+                'user_id'                 => $user_id,
+                'revision_type'           => 'base_fee_override',
+                'old_course_id'           => (int)$resolvedCourse['id'],
+                'new_course_id'           => (int)$resolvedCourse['id'],
+                'old_course_fee_snapshot' => pepp_rupees_to_paise($resolvedCourse['total_fee']),
+                'new_course_fee_snapshot' => $grossFeePaise,
+                'old_discount_amount'     => 0,
+                'new_discount_amount'     => $discountPaise,
+                'old_total_fee'           => null,
+                'new_total_fee'           => $totalFeePaise,
+                'reason'                  => trim((string)$d['custom_gross_fee_reason']),
+                'admin_id'                => $_SESSION['admin_id'] ?? null,
+                'admin_username'          => $admin_username,
+            ]);
+        }
 
         // Future installments (#1 = registration payment)
-        if ($d['payment_plan'] !== 'One Time' && !empty($d['installments'])) {
-            $ins = $pdo->prepare("INSERT INTO instalment_details (user_id, instalment_number, amount, due_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', NOW(), NOW())");
-            foreach ($d['installments'] as $n => $row) {
-                if ((float)$row['amount'] > 0 && $row['due_date']) {
-                    $ins->execute([$user_id, $n, $row['amount'], $row['due_date']]);
+        if ($d['payment_plan'] !== 'One Time' && !empty($cleanInstallments)) {
+            $ins = $pdo->prepare("INSERT INTO instalment_details (user_id, instalment_number, amount, due_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', {$nowSql}, {$nowSql})");
+            foreach ($cleanInstallments as $n => $row) {
+                if ($row['paise'] > 0) {
+                    $ins->execute([$user_id, $n, pepp_paise_to_decimal_str($row['paise']), $row['due_date']]);
                 }
             }
         }
@@ -197,6 +308,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'add_s
                     'peppkit_eligible' => ($_POST['peppkit_eligible'] ?? '') === 'Eligible' ? 'Eligible' : 'Not Eligible',
                     'course_duration_date' => $_POST['course_duration_date'] ?? '',
                     'installments' => $installments,
+                    'fee_source' => 'manual_add',
+                    'custom_gross_fee_enabled' => isset($_POST['custom_gross_fee_enabled']) && $_POST['custom_gross_fee_enabled'] === '1',
+                    'custom_gross_fee' => $_POST['custom_gross_fee'] ?? '',
+                    'custom_gross_fee_reason' => trim($_POST['custom_gross_fee_reason'] ?? ''),
                 ];
                 if ($data['mobile_same_as_whatsapp'] === 'yes') $data['mobile_number'] = $data['whatsapp_number'];
                 if ($data['emergency_contact'] === '') $data['emergency_contact'] = $data['whatsapp_number'];
@@ -246,6 +361,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'impor
                     'joined_date' => date('Y-m-d'), 'payment_mode' => 'Online', 'payment_account_id' => null,
                     'discount_amount' => 0, 'discount_remark' => '', 'payment_plan' => 'One Time',
                     'peppkit_eligible' => 'Not Eligible', 'course_duration_date' => '', 'installments' => [],
+                    'fee_source' => 'csv_import',
                 ];
                 $new_id = insert_student($pdo, $data, $admin_username);
                 $import_results[] = ['row' => $row_no, 'ok' => true, 'msg' => "{$nm} → {$new_id}"];
@@ -408,6 +524,18 @@ include 'includes/admin_nav.php';
                     </select></div>
                 <div class="field"><label>Discount (₹)</label><input type="number" name="discount_amount" id="discount" min="0" step="0.01" value="<?php echo $fd('discount_amount', '0'); ?>" onchange="renderInstallments()"></div>
                 <div class="field"><label>Discount Remark</label><input type="text" name="discount_remark" value="<?php echo $fd('discount_remark'); ?>"></div>
+                <?php if (is_super_admin()): ?>
+                <div class="field full" style="padding:10px 12px; border:1px solid var(--border); border-radius:8px; background:var(--surface);">
+                    <label style="display:inline-flex; align-items:center; gap:8px; cursor:pointer; font-weight:700; margin-bottom:0;">
+                        <input type="checkbox" name="custom_gross_fee_enabled" id="custom-gross-toggle" value="1" onchange="toggleCustomGrossFee()" style="width:16px; height:16px; accent-color:var(--accent);">
+                        Super Admin: Lock a custom historical gross fee instead of the current catalogue fee
+                    </label>
+                    <div id="custom-gross-fields" style="display:none; margin-top:10px;" class="form-grid">
+                        <div class="field"><label>Custom Agreed Gross Fee (₹)</label><input type="number" name="custom_gross_fee" id="custom-gross-fee" min="0" step="0.01" oninput="renderInstallments()"></div>
+                        <div class="field"><label>Override Reason <span class="req">*</span></label><input type="text" name="custom_gross_fee_reason" id="custom-gross-reason" placeholder="e.g. Pre-hike agreed historical batch rate"></div>
+                    </div>
+                </div>
+                <?php endif; ?>
                 <div class="field"><label>PEPP Kit</label>
                     <select name="peppkit_eligible">
                         <option value="Not Eligible">Not Eligible</option>
@@ -455,9 +583,41 @@ const courseSel = document.getElementById('pepp-course');
 const yearSel = document.querySelector('select[name=\"pepp_academic_year\"]');
 
 function courseFee() {
+    const toggle = document.getElementById('custom-gross-toggle');
+    const customInput = document.getElementById('custom-gross-fee');
+    if (toggle && toggle.checked && customInput && customInput.value !== '') {
+        return parseFloat(customInput.value || 0);
+    }
     const sel = document.getElementById('pepp-course');
     const opt = sel ? sel.options[sel.selectedIndex] : null;
     return opt ? parseFloat(opt.dataset.fee || 0) : 0;
+}
+function toggleCustomGrossFee() {
+    const toggle = document.getElementById('custom-gross-toggle');
+    const box = document.getElementById('custom-gross-fields');
+    const reason = document.getElementById('custom-gross-reason');
+    if (!toggle || !box) return;
+    box.style.display = toggle.checked ? 'grid' : 'none';
+    if (reason) reason.required = toggle.checked;
+    renderInstallments();
+}
+function distributePaiseAdd(remainingPaise, slots) {
+    if (slots <= 0) return [];
+    if (remainingPaise <= 0) return Array(slots).fill(0);
+    if (slots === 1) return [remainingPaise];
+    if (remainingPaise % 100 === 0) {
+        const rs = Math.floor(remainingPaise / 100);
+        const base = Math.floor(rs / slots);
+        const rem = rs - (base * slots);
+        const arr = Array(slots).fill(base * 100);
+        arr[slots - 1] += rem * 100;
+        return arr;
+    }
+    const baseP = Math.floor(remainingPaise / slots);
+    const remP = remainingPaise - (baseP * slots);
+    const arr = Array(slots).fill(baseP);
+    arr[slots - 1] += remP;
+    return arr;
 }
 function updateFeeHint() {
     const f = courseFee();
@@ -498,16 +658,18 @@ function renderInstallments() {
     const box = document.getElementById('installments-box');
     box.innerHTML = '';
     if (plan === 'One Time') return;
-    const n = parseInt(plan);
-    const paid = parseFloat(document.getElementById('paid-amount').value || 0);
-    const disc = parseFloat(document.getElementById('discount').value || 0);
-    const remaining = Math.max(0, courseFee() - disc - paid);
-    const per = n > 1 ? Math.round(remaining / (n - 1)) : 0;
-    let html = '<div class=\"alert alert-warn\"><i class=\"fas fa-circle-info\"></i><span>Installment #1 = the payment above (₹' + paid.toLocaleString('en-IN') + '). Schedule the remaining ₹' + remaining.toLocaleString('en-IN') + ':</span></div><div class=\"form-grid\">';
+    const n = parseInt(plan, 10);
+    const feeP = Math.round(courseFee() * 100);
+    const paidP = Math.round(parseFloat(document.getElementById('paid-amount').value || 0) * 100);
+    const discP = Math.round(parseFloat(document.getElementById('discount').value || 0) * 100);
+    const remainingP = Math.max(0, feeP - discP - paidP);
+    const splits = distributePaiseAdd(remainingP, Math.max(0, n - 1));
+    let html = '<div class=\"alert alert-warn\"><i class=\"fas fa-circle-info\"></i><span>Installment #1 = the payment above (₹' + (paidP / 100).toLocaleString('en-IN') + '). Schedule the exact remaining ₹' + (remainingP / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 }) + ':</span></div><div class=\"form-grid\">';
     for (let i = 2; i <= n; i++) {
         const d = new Date(); d.setMonth(d.getMonth() + (i - 1));
-        html += '<div class=\"field\"><label>Installment #' + i + ' amount (₹)</label><input type=\"number\" name=\"installment_' + i + '_amount\" min=\"0\" step=\"0.01\" value=\"' + per + '\"></div>' +
-                '<div class=\"field\"><label>Installment #' + i + ' due date</label><input type=\"date\" name=\"installment_' + i + '_due_date\" value=\"' + d.toISOString().slice(0,10) + '\"></div>';
+        const valRupees = ((splits[i - 2] || 0) / 100).toFixed(2).replace(/\\.00$/, '');
+        html += '<div class=\"field\"><label>Installment #' + i + ' amount (₹)</label><input type=\"number\" name=\"installment_' + i + '_amount\" min=\"0\" step=\"0.01\" value=\"' + valRupees + '\" required></div>' +
+                '<div class=\"field\"><label>Installment #' + i + ' due date</label><input type=\"date\" name=\"installment_' + i + '_due_date\" value=\"' + d.toISOString().slice(0,10) + '\" required></div>';
     }
     box.innerHTML = html + '</div>';
 }

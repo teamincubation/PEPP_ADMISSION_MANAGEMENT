@@ -1751,7 +1751,11 @@ class CommunicationEngine {
                     } elseif ($val === 'course_name' || $val === 'current_course_name') {
                         $resolvedVal = $student['pepp_course'] ?? '';
                     } elseif ($val === 'current_course_fee' || $val === 'course_fee') {
-                        $courseFee = (float)($student['total_fee'] ?? 0) + (float)($student['discount_amount'] ?? 0);
+                        if (isset($student['course_fee_snapshot']) && $student['course_fee_snapshot'] !== null && $student['course_fee_snapshot'] !== '') {
+                            $courseFee = (float)$student['course_fee_snapshot'];
+                        } else {
+                            $courseFee = (float)($student['total_fee'] ?? 0) + (float)($student['discount_amount'] ?? 0);
+                        }
                         $resolvedVal = number_format($courseFee);
                     } elseif ($val === 'academic_year') {
                         $resolvedVal = $student['pepp_academic_year'] ?? '';

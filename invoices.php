@@ -1,6 +1,7 @@
 <?php
 require_once 'includes/auth.php';
 require_permission('invoices');
+require_once 'includes/fee_service.php';
 
 /* Defensive include: if any invoice file was not uploaded, show a clear
    checklist instead of an HTTP 500 page. */
@@ -39,13 +40,42 @@ if (!invoices_table_exists($pdo)) {
     exit();
 }
 
+$hasInvStatusCol = pepp_fee_column_exists($pdo, 'invoices', 'status');
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!csrf_verify()) {
         $error_message = 'Security token mismatch. Please retry.';
     } else {
         $action = $_POST['action'] ?? '';
         try {
-            if ($action === 'resend_email') {
+            if ($action === 'accounting_adjust_invoice') {
+                if (!is_super_admin()) {
+                    $error_message = 'Access Denied: Only the Super Admin may record an accounting invoice cancellation or GST credit-note adjustment.';
+                } else {
+                    try {
+                        $res = pepp_accounting_adjust_invoice_tx(
+                            $pdo,
+                            (int)($_POST['invoice_id'] ?? 0),
+                            [
+                                'target_status'         => $_POST['target_status'] ?? '',
+                                'void_reason'           => $_POST['void_reason'] ?? '',
+                                'credit_note_ref'       => $_POST['credit_note_ref'] ?? '',
+                                'confirm_gst_statutory' => isset($_POST['confirm_statutory_ack']) && $_POST['confirm_statutory_ack'] === '1',
+                            ],
+                            [
+                                'is_super_admin' => true,
+                                'admin_id'       => $_SESSION['admin_id'] ?? null,
+                                'admin_username' => $admin_username,
+                            ]
+                        );
+                        $success_message = "Invoice {$res['invoice_no']} archived as '" . str_replace('_', ' ', (string)$res['status']) . "'. Historical record and invoice sequence remain permanently preserved.";
+                    } catch (InvalidArgumentException $e) {
+                        $error_message = $e->getMessage();
+                    } catch (RuntimeException $e) {
+                        $error_message = $e->getMessage();
+                    }
+                }
+            } elseif ($action === 'resend_email') {
                 $id = (int)($_POST['invoice_id'] ?? 0);
                 $stmt = $pdo->prepare("SELECT i.*, pa.account_name FROM invoices i LEFT JOIN payment_accounts pa ON pa.id = i.payment_account_id WHERE i.id = ?");
                 $stmt->execute([$id]);
@@ -65,11 +95,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $with_email = isset($_POST['with_email']);
                 $made = 0; $skipped = 0;
 
-                // Registration payments without an invoice
+                // Registration payments without an active invoice
+                $activeInvJoinCond = $hasInvStatusCol ? " AND i.status = 'active'" : '';
                 $rows = $pdo->query("
                     SELECT u.id, u.user_id, u.paid_amount, u.payment_account_id, u.payment_mode, u.paid_date
                     FROM users u
-                    LEFT JOIN invoices i ON i.source = 'registration' AND i.source_ref = u.id
+                    LEFT JOIN invoices i ON i.source = 'registration' AND i.source_ref = u.id{$activeInvJoinCond}
                     WHERE u.status = 'approved' AND u.paid_amount > 0 AND i.id IS NULL
                 ")->fetchAll();
                 foreach ($rows as $r) {
@@ -82,12 +113,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $ok ? $made++ : $skipped++;
                 }
 
-                // Approved installments without an invoice
+                // Approved installments without an active invoice
                 $rows = $pdo->query("
                     SELECT d.id, d.user_id, COALESCE(d.paid_amount, d.amount) AS amt, d.payment_account_id,
                            d.payment_mode, d.paid_date, d.instalment_number
                     FROM instalment_details d
-                    LEFT JOIN invoices i ON i.source = 'installment' AND i.source_ref = d.id
+                    LEFT JOIN invoices i ON i.source = 'installment' AND i.source_ref = d.id{$activeInvJoinCond}
                     WHERE d.status IN ('approved','paid') AND i.id IS NULL
                 ")->fetchAll();
                 foreach ($rows as $r) {
@@ -133,12 +164,14 @@ $total = 0; $invoices = [];
 $stats = ['count' => 0, 'gst_count' => 0, 'gross' => 0, 'tax' => 0];
 
 try {
+    $activeWhere = $hasInvStatusCol ? "WHERE status = 'active'" : '';
     $stats = $pdo->query("
         SELECT COUNT(*) AS count,
-               SUM(invoice_type = 'gst') AS gst_count,
+               SUM(CASE WHEN invoice_type = 'gst' THEN 1 ELSE 0 END) AS gst_count,
                COALESCE(SUM(gross_amount), 0) AS gross,
                COALESCE(SUM(cgst_amount + sgst_amount), 0) AS tax
         FROM invoices
+        {$activeWhere}
     ")->fetch();
 
     $stmt = $pdo->prepare("SELECT COUNT(*) FROM invoices i WHERE $where_sql");
@@ -244,8 +277,20 @@ include 'includes/admin_nav.php';
             <?php foreach ($invoices as $inv): ?>
                 <tr>
                     <td>
+                        <?php $invSt = (string)($inv['status'] ?? 'active'); ?>
                         <div class="cell-main"><?php echo e($inv['invoice_no']); ?></div>
-                        <div class="cell-sub"><?php echo $inv['paid_date'] ? date('d M Y', strtotime($inv['paid_date'])) : '-'; ?> · <span class="badge <?php echo $inv['invoice_type'] === 'gst' ? 'amber' : 'blue'; ?>" style="font-size:.62rem;"><?php echo $inv['invoice_type'] === 'gst' ? 'GST' : 'Non-GST'; ?></span></div>
+                        <div class="cell-sub">
+                            <?php echo $inv['paid_date'] ? date('d M Y', strtotime($inv['paid_date'])) : '-'; ?> ·
+                            <span class="badge <?php echo $inv['invoice_type'] === 'gst' ? 'amber' : 'blue'; ?>" style="font-size:.62rem;"><?php echo $inv['invoice_type'] === 'gst' ? 'GST' : 'Non-GST'; ?></span>
+                            <?php if ($invSt !== 'active'): ?>
+                                <span class="badge red" style="font-size:.62rem;" title="<?php echo e($inv['void_reason'] ?? ''); ?>">
+                                    <?php echo $invSt === 'credit_note_adjusted' ? 'Credit Note' : 'Voided'; ?>
+                                </span>
+                            <?php endif; ?>
+                        </div>
+                        <?php if ($invSt !== 'active' && !empty($inv['credit_note_ref'])): ?>
+                            <div class="cell-sub" style="font-size:.68rem;">CN Ref: <?php echo e($inv['credit_note_ref']); ?></div>
+                        <?php endif; ?>
                     </td>
                     <td>
                         <div class="cell-main"><?php echo e($inv['student_name']); ?></div>
@@ -276,6 +321,15 @@ include 'includes/admin_nav.php';
                             <input type="hidden" name="invoice_id" value="<?php echo (int)$inv['id']; ?>">
                             <button type="submit" class="btn btn-sm btn-soft-blue" title="Send / resend email"><i class="fas fa-paper-plane"></i></button>
                         </form>
+                        <?php if (is_super_admin() && $hasInvStatusCol && ($inv['status'] ?? 'active') === 'active'): ?>
+                            <button type="button" class="btn btn-sm btn-soft-amber" title="Accounting Void / GST Credit Note" onclick='openInvAccountingModal(<?php echo json_encode([
+                                "id" => (int)$inv["id"],
+                                "no" => $inv["invoice_no"],
+                                "type" => $inv["invoice_type"],
+                                "student" => $inv["student_name"],
+                                "amount" => (float)$inv["gross_amount"],
+                            ], JSON_HEX_APOS | JSON_HEX_QUOT); ?>)'><i class="fas fa-file-circle-minus"></i></button>
+                        <?php endif; ?>
                         <a class="btn btn-sm btn-outline" href="student-details.php?user_id=<?php echo urlencode($inv['user_id']); ?>" title="Student profile"><i class="fas fa-user"></i></a>
                     </td>
                 </tr>
@@ -295,5 +349,60 @@ include 'includes/admin_nav.php';
         <?php endif; ?>
     </div>
 </div>
+
+<?php if (is_super_admin() && $hasInvStatusCol): ?>
+<!-- ── SUPER ADMIN: ACCOUNTING VOID / GST CREDIT-NOTE MODAL (OD-CF-8) ── -->
+<div class="modal-backdrop" id="inv-accounting-modal">
+    <div class="modal" style="max-width:560px; width:92%;">
+        <div class="modal-head">
+            <h3><i class="fas fa-file-circle-minus" style="color:var(--amber-ink);"></i> Accounting Adjustment — <span id="ia-inv-no"></span></h3>
+            <button type="button" class="modal-close" onclick="closeModal('inv-accounting-modal')"><i class="fas fa-xmark"></i></button>
+        </div>
+        <form method="POST" id="inv-accounting-form">
+            <?php echo csrf_field(); ?>
+            <input type="hidden" name="action" value="accounting_adjust_invoice">
+            <input type="hidden" name="invoice_id" id="ia-inv-id">
+            <input type="hidden" name="target_status" id="ia-target-status">
+            <div class="modal-body">
+                <div class="alert alert-warn" style="margin-bottom:12px; font-size:.82rem;">
+                    <i class="fas fa-shield-halved"></i>
+                    <span id="ia-policy-note"></span>
+                </div>
+                <div class="field" id="ia-cn-wrap" style="margin-bottom:12px; display:none;">
+                    <label>Statutory GST Credit-Note Reference <span class="req">*</span></label>
+                    <input type="text" name="credit_note_ref" id="ia-cn-ref" maxlength="80" placeholder="e.g. CN/2627/001">
+                </div>
+                <div class="field" style="margin-bottom:12px;">
+                    <label>Accounting Reason <span class="req">*</span></label>
+                    <textarea name="void_reason" rows="2" required minlength="5" placeholder="Document accounting justification (min 5 characters)"></textarea>
+                </div>
+                <label style="display:flex; align-items:flex-start; gap:8px; font-size:.82rem; font-weight:700; cursor:pointer;">
+                    <input type="checkbox" name="confirm_statutory_ack" value="1" required style="margin-top:3px; width:16px; height:16px; accent-color:var(--accent);">
+                    <span>I understand that this invoice row and its sequential number are permanently preserved (never deleted or reused), and for GST invoices this internal ERP status does NOT replace statutory GST credit-note filing or GSTR-1 reporting.</span>
+                </label>
+            </div>
+            <div class="modal-foot">
+                <button type="button" class="btn btn-outline" onclick="closeModal('inv-accounting-modal')">Cancel</button>
+                <button type="submit" class="btn btn-primary"><i class="fas fa-lock"></i> Record Accounting Adjustment</button>
+            </div>
+        </form>
+    </div>
+</div>
+<script>
+function openInvAccountingModal(inv) {
+    document.getElementById('inv-accounting-form').reset();
+    document.getElementById('ia-inv-id').value = inv.id;
+    document.getElementById('ia-inv-no').textContent = inv.no + ' (' + inv.student + ')';
+    const isGst = (inv.type === 'gst');
+    document.getElementById('ia-target-status').value = isGst ? 'credit_note_adjusted' : 'voided';
+    document.getElementById('ia-cn-wrap').style.display = isGst ? 'block' : 'none';
+    document.getElementById('ia-cn-ref').required = isGst;
+    document.getElementById('ia-policy-note').innerHTML = isGst
+        ? '<strong>GST Invoice (' + inv.no + ' — ₹' + Number(inv.amount || 0).toLocaleString('en-IN') + '):</strong> GST invoices cannot be auto-voided or deleted. Enter the official statutory Credit-Note reference to archive this invoice as Credit Note Adjusted.'
+        : '<strong>Non-GST Receipt (' + inv.no + ' — ₹' + Number(inv.amount || 0).toLocaleString('en-IN') + '):</strong> This marks the receipt as Voided while preserving the historical record and sequential invoice number permanently.';
+    openModal('inv-accounting-modal');
+}
+</script>
+<?php endif; ?>
 
 <?php include 'includes/admin_footer.php'; ?>

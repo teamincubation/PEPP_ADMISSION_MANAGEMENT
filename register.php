@@ -2,22 +2,65 @@
 session_start();
 require_once 'config/database.php';
 require_once 'includes/file_helper.php';
+require_once 'includes/fee_service.php';
 
-// ── AJAX: validate a coupon / referral code and return the discounted fee ──
+// ── AJAX: validate a coupon / referral code and return the discounted fee + signed 30-min quote ──
 if (isset($_GET['check_code'])) {
     header('Content-Type: application/json');
     require_once __DIR__ . '/includes/referral_helper.php';
-    $course = trim($_GET['course'] ?? '');
-    $year   = trim($_GET['year'] ?? '');
-    $code   = trim($_GET['code'] ?? '');
-    $email  = trim($_GET['email'] ?? '');
-    $wa     = trim($_GET['whatsapp'] ?? '');
-    $fee = course_fee($pdo, $course, $year);
-    if ($code === '') { echo json_encode(['fee' => $fee]); exit; }
-    $info = validate_code($pdo, $code, $course, $year, $fee, $email, $wa);
+    $course     = trim($_GET['course'] ?? '');
+    $year       = trim($_GET['year'] ?? '');
+    $code       = trim($_GET['code'] ?? '');
+    $email      = trim($_GET['email'] ?? '');
+    $wa         = trim($_GET['whatsapp'] ?? '');
+    $quoteToken = trim($_GET['quote_token'] ?? '');
+    $courseRow  = pepp_resolve_course($pdo, null, $course, $year, true);
+    if (!$courseRow) {
+        echo json_encode(['ok' => false, 'fee' => 0, 'discount' => 0, 'payable' => 0, 'message' => 'Selected course not found.']);
+        exit;
+    }
+
+    // Honor an already-issued valid 30-minute signed quote for this exact course+year+session; else issue a fresh quote
+    $activeQuote = null;
+    if ($quoteToken !== '') {
+        $qVerify = pepp_verify_registration_fee_quote($quoteToken, (int)$courseRow['id'], (string)$courseRow['course_name'], $year);
+        if ($qVerify['status'] === 'valid') {
+            $activeQuote = [
+                'token'      => $quoteToken,
+                'course_id'  => (int)$qVerify['payload']['cid'],
+                'fee_paise'  => (int)$qVerify['payload']['fp'],
+                'fee_rupees' => pepp_paise_to_rupees((int)$qVerify['payload']['fp']),
+                'expires_at' => (int)$qVerify['payload']['exp'],
+            ];
+        }
+    }
+    if ($activeQuote === null) {
+        $activeQuote = pepp_issue_registration_fee_quote($courseRow, $year);
+    }
+
+    $fee = $activeQuote['fee_rupees'];
+    if ($code === '') {
+        echo json_encode([
+            'fee'              => $fee,
+            'course_id'        => $activeQuote['course_id'],
+            'quote_token'      => $activeQuote['token'],
+            'quote_expires_at' => $activeQuote['expires_at'],
+        ]);
+        exit;
+    }
+    $info = validate_code($pdo, $code, $course, $year, $fee, $email, $wa, $activeQuote['course_id']);
+    $discPaise = pepp_rupees_to_paise($info['discount'] ?? 0);
+    $payablePaise = max(0, $activeQuote['fee_paise'] - $discPaise);
     echo json_encode([
-        'ok' => $info['ok'], 'kind' => $info['kind'], 'discount' => round($info['discount'], 2),
-        'fee' => $fee, 'payable' => max(0, round($fee - $info['discount'], 2)), 'message' => $info['message'],
+        'ok'               => $info['ok'],
+        'kind'             => $info['kind'],
+        'discount'         => pepp_paise_to_rupees($discPaise),
+        'fee'              => $fee,
+        'payable'          => pepp_paise_to_rupees($payablePaise),
+        'message'          => $info['message'],
+        'course_id'        => $activeQuote['course_id'],
+        'quote_token'      => $activeQuote['token'],
+        'quote_expires_at' => $activeQuote['expires_at'],
     ]);
     exit;
 }
@@ -29,16 +72,36 @@ if (isset($_GET['get_public_coupons'])) {
     $year   = trim($_GET['year'] ?? '');
     $coupons = [];
     try {
-        $stmt = $pdo->prepare("
-            SELECT code, description, discount_type, discount_value, max_discount 
-            FROM coupons 
-            WHERE status = 'active' 
-              AND (scope_year IS NULL OR scope_year = '' OR scope_year = ?)
-              AND (scope_course IS NULL OR scope_course = '' OR FIND_IN_SET(?, scope_course) > 0)
-              AND visibility = 'public'
-            ORDER BY id DESC
-        ");
-        $stmt->execute([$year, $course]);
+        $cRow = pepp_resolve_course($pdo, null, $course, $year, true);
+        $hasScopeTbl = pepp_fee_table_exists($pdo, 'coupon_course_scopes');
+        if ($cRow && $hasScopeTbl) {
+            $stmt = $pdo->prepare("
+                SELECT c.code, c.description, c.discount_type, c.discount_value, c.max_discount
+                  FROM coupons c
+                 WHERE c.status = 'active'
+                   AND (c.scope_year IS NULL OR c.scope_year = '' OR c.scope_year = ?)
+                   AND (
+                        (c.scope_course IS NULL OR c.scope_course = '')
+                        AND NOT EXISTS (SELECT 1 FROM coupon_course_scopes cs WHERE cs.coupon_id = c.id)
+                        OR EXISTS (SELECT 1 FROM coupon_course_scopes cs WHERE cs.coupon_id = c.id AND cs.course_id = ?)
+                        OR FIND_IN_SET(?, c.scope_course) > 0
+                   )
+                   AND c.visibility = 'public'
+                 ORDER BY c.id DESC
+            ");
+            $stmt->execute([$year, (int)$cRow['id'], $course]);
+        } else {
+            $stmt = $pdo->prepare("
+                SELECT code, description, discount_type, discount_value, max_discount
+                  FROM coupons
+                 WHERE status = 'active'
+                   AND (scope_year IS NULL OR scope_year = '' OR scope_year = ?)
+                   AND (scope_course IS NULL OR scope_course = '' OR FIND_IN_SET(?, scope_course) > 0)
+                   AND visibility = 'public'
+                 ORDER BY id DESC
+            ");
+            $stmt->execute([$year, $course]);
+        }
         $coupons = $stmt->fetchAll(PDO::FETCH_ASSOC);
     } catch (Exception $e) {
         error_log('get_public_coupons: ' . $e->getMessage());
@@ -47,11 +110,24 @@ if (isset($_GET['get_public_coupons'])) {
     exit;
 }
 
-// ── AJAX: just the fee for a course/year (no code) ──
+// ── AJAX: signed 30-min fee quote for a course/year (OD-CF-2) ──
 if (isset($_GET['fee_only'])) {
     header('Content-Type: application/json');
-    require_once __DIR__ . '/includes/referral_helper.php';
-    echo json_encode(['fee' => course_fee($pdo, trim($_GET['course'] ?? ''), trim($_GET['year'] ?? ''))]);
+    $course = trim($_GET['course'] ?? '');
+    $year   = trim($_GET['year'] ?? '');
+    $cRow = pepp_resolve_course($pdo, null, $course, $year, true);
+    if (!$cRow) {
+        echo json_encode(['fee' => 0, 'course_id' => 0, 'quote_token' => '', 'quote_expires_at' => 0]);
+        exit;
+    }
+    $q = pepp_issue_registration_fee_quote($cRow, $year);
+    echo json_encode([
+        'fee'              => $q['fee_rupees'],
+        'course_id'        => $q['course_id'],
+        'quote_token'      => $q['token'],
+        'quote_expires_at' => $q['expires_at'],
+        'quote_ttl_seconds'=> $q['ttl_seconds'],
+    ]);
     exit;
 }
 
@@ -191,6 +267,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         'how_know_pepp' => trim($_POST['how_know_pepp'] ?? ''),
         'terms_agreed' => isset($_POST['terms_agreed']) ? 'yes' : 'no',
         'coupon_code' => strtoupper(trim($_POST['coupon_code'] ?? '')),
+        'fee_quote_token' => trim($_POST['fee_quote_token'] ?? ''),
+        'pepp_course_id' => (int)($_POST['pepp_course_id'] ?? 0),
     ];
     
     if (empty($form_data['name'])) $validation_errors['name'] = 'Name is required';
@@ -211,19 +289,172 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (empty($form_data['university_board'])) $validation_errors['university_board'] = 'University/Board is required';
     if (empty($form_data['pepp_course'])) $validation_errors['pepp_course'] = 'PEPP Course is required';
     if (empty($form_data['pepp_academic_year'])) $validation_errors['pepp_academic_year'] = 'PEPP Academic Year is required';
-    if (empty($form_data['paid_amount'])) $validation_errors['paid_amount'] = 'Paid amount is required';
+    if ($form_data['paid_amount'] === '') {
+        $validation_errors['paid_amount'] = 'Paid amount is required';
+    } elseif (!is_numeric($form_data['paid_amount']) || (float)$form_data['paid_amount'] < 0) {
+        $validation_errors['paid_amount'] = 'Paid amount must be a valid non-negative number';
+    }
     if (empty($form_data['paid_date'])) $validation_errors['paid_date'] = 'Paid date is required';
     if (empty($form_data['how_know_pepp'])) $validation_errors['how_know_pepp'] = 'Please tell us how you know about PEPP Learning';
     if ($form_data['terms_agreed'] !== 'yes') $validation_errors['terms_agreed'] = 'You must agree to Terms & Conditions';
 
-    // Validate coupon/referral code (optional) and compute the discount server-side
+    // Handle file uploads with session persistence BEFORE fee quote evaluation so
+    // expired-quote handling knows accurately whether payment proof has already been uploaded (OD-CF-2).
+    $payment_screenshot_path = $_SESSION['temp_payment_screenshot_path'] ?? '';
+    if (isset($_FILES['payment_screenshot']) && $_FILES['payment_screenshot']['error'] === UPLOAD_ERR_OK) {
+        $new_path = handle_file_upload_with_replace('payment_screenshot', 'payments', $payment_screenshot_path ?: null, ['jpg', 'jpeg', 'png', 'webp', 'pdf']);
+        if ($new_path) {
+            $payment_screenshot_path = $new_path;
+            $_SESSION['temp_payment_screenshot_path'] = $payment_screenshot_path;
+        }
+    }
+    if (empty($payment_screenshot_path)) {
+        $validation_errors['payment_screenshot'] = 'Payment screenshot is required';
+    }
+
+    $photo_upload_path = $_SESSION['temp_photo_upload_path'] ?? '';
+    if (isset($_FILES['photo_upload']) && $_FILES['photo_upload']['error'] === UPLOAD_ERR_OK) {
+        $new_path = handle_file_upload_with_replace('photo_upload', 'photos', $photo_upload_path ?: null, ['jpg', 'jpeg', 'png', 'webp']);
+        if ($new_path) {
+            $photo_upload_path = $new_path;
+            $_SESSION['temp_photo_upload_path'] = $photo_upload_path;
+        }
+    }
+    if (empty($photo_upload_path)) {
+        $validation_errors['photo_upload'] = 'Student photo is required';
+    }
+
+    // ── OD-CF-2: Canonical course resolution + HMAC-signed 30-minute fee quote verification ──
+    $resolved_course = null;
+    $locked_snapshot_paise = null;
+    $locked_fee_source = 'registration';
+    $locked_quote_id = null;
+    $locked_fee_review_required = 0;
+    $locked_fee_review_reason = null;
+    $expired_quote_meta = null;
+
+    if (empty($validation_errors['pepp_course']) && empty($validation_errors['pepp_academic_year'])) {
+        $resolved_course = pepp_resolve_course(
+            $pdo,
+            $form_data['pepp_course_id'] > 0 ? $form_data['pepp_course_id'] : null,
+            $form_data['pepp_course'],
+            $form_data['pepp_academic_year'],
+            true
+        );
+        // If submitted course_id did not match the selected name+year, re-resolve strictly by (course_name, academic_year)
+        if ($resolved_course && (string)$resolved_course['course_name'] !== $form_data['pepp_course']) {
+            $resolved_course = pepp_resolve_course($pdo, null, $form_data['pepp_course'], $form_data['pepp_academic_year'], true);
+        }
+        if (!$resolved_course) {
+            $validation_errors['pepp_course'] = 'The selected course is not currently open for this academic year.';
+        } else {
+            $liveFeePaise = pepp_rupees_to_paise($resolved_course['total_fee']);
+            $paidAmtPaise = (is_numeric($form_data['paid_amount']) && (float)$form_data['paid_amount'] >= 0)
+                ? pepp_rupees_to_paise($form_data['paid_amount'])
+                : 0;
+            $hasPaymentAlreadyMade = ($paidAmtPaise > 0 && !empty($payment_screenshot_path));
+            $submittedToken = $form_data['fee_quote_token'];
+
+            if ($submittedToken !== '') {
+                $qCheck = pepp_verify_registration_fee_quote(
+                    $submittedToken,
+                    (int)$resolved_course['id'],
+                    (string)$resolved_course['course_name'],
+                    $form_data['pepp_academic_year']
+                );
+                if ($qCheck['status'] === 'valid') {
+                    // Honor the server-signed 30-minute quote even if catalogue changed concurrently
+                    $locked_snapshot_paise = (int)$qCheck['payload']['fp'];
+                    $locked_quote_id       = (string)$qCheck['payload']['qid'];
+                    $locked_fee_source     = 'registration';
+                } elseif ($qCheck['status'] === 'expired') {
+                    $quotedPaise = (int)$qCheck['payload']['fp'];
+                    if ($quotedPaise === $liveFeePaise) {
+                        // Catalogue price did not change after expiry — lock cleanly at the unchanged price
+                        $locked_snapshot_paise = $liveFeePaise;
+                        $locked_quote_id       = null;
+                        $locked_fee_source     = 'registration';
+                    } elseif (!$hasPaymentAlreadyMade) {
+                        // OD-CF-2: Expired quote WITHOUT payment -> prompt student to confirm current price
+                        $freshQuote = pepp_issue_registration_fee_quote($resolved_course, $form_data['pepp_academic_year']);
+                        $form_data['fee_quote_token'] = $freshQuote['token'];
+                        $form_data['pepp_course_id']  = $freshQuote['course_id'];
+                        $validation_errors['general'] = sprintf(
+                            'Your 30-minute fee quote (%s) expired and the current catalogue fee for %s is now %s. Please review the updated fee below and submit again to confirm.',
+                            pepp_format_paise_inr($quotedPaise, true),
+                            $resolved_course['course_name'],
+                            pepp_format_paise_inr($liveFeePaise, true)
+                        );
+                    } else {
+                        // OD-CF-2: Expired quote WITH payment already made -> accept registration & route to
+                        // explicit financial review without silently inflating payable or discarding payment proof!
+                        $locked_snapshot_paise      = null;
+                        $locked_fee_source          = 'unresolved';
+                        $locked_quote_id            = null;
+                        $locked_fee_review_required = 1;
+                        $locked_fee_review_reason   = sprintf(
+                            'Submitted after 30-minute fee quote expired (quoted %s at %s, live catalogue %s at submit); payment proof preserved for authorized financial review.',
+                            pepp_format_paise_inr($quotedPaise, true),
+                            date('Y-m-d H:i:s', (int)$qCheck['payload']['iat']),
+                            pepp_format_paise_inr($liveFeePaise, true)
+                        );
+                        $expired_quote_meta = [
+                            'quoted_paise' => $quotedPaise,
+                            'live_paise'   => $liveFeePaise,
+                            'issued_at'    => (int)$qCheck['payload']['iat'],
+                        ];
+                    }
+                } elseif ($qCheck['status'] === 'mismatch') {
+                    // Cross-course / cross-year / cross-session quote reuse rejected cleanly (OD-CF-2)
+                    $freshQuote = pepp_issue_registration_fee_quote($resolved_course, $form_data['pepp_academic_year']);
+                    $form_data['fee_quote_token'] = $freshQuote['token'];
+                    $form_data['pepp_course_id']  = $freshQuote['course_id'];
+                    $validation_errors['general'] = 'The selected course or academic year changed after your fee quote was issued. Please review the current course fee (' . pepp_format_paise_inr($liveFeePaise, true) . ') and submit again.';
+                } else {
+                    // Tampered / malformed signature: never trust client values; bind strictly to server DB live fee
+                    $locked_snapshot_paise = $liveFeePaise;
+                    $locked_fee_source     = 'registration';
+                }
+            } else {
+                // No client quote token (e.g. non-JS or direct submission): lock directly from server DB
+                $locked_snapshot_paise = $liveFeePaise;
+                $locked_fee_source     = 'registration';
+            }
+
+            // Prevent duplicate quote reuse (double-submit protection)
+            if ($locked_quote_id !== null && pepp_fee_column_exists($pdo, 'users', 'registration_quote_id')) {
+                $dupQ = $pdo->prepare("SELECT COUNT(*) FROM users WHERE registration_quote_id = ?");
+                $dupQ->execute([$locked_quote_id]);
+                if ((int)$dupQ->fetchColumn() > 0) {
+                    $validation_errors['general'] = 'This registration quote has already been submitted. Please check your confirmation email or refresh to start a new registration.';
+                }
+            }
+        }
+    }
+
+    // Validate coupon/referral code (optional) strictly against the verified quoted/resolved server fee (OD-CF-2)
     $applied_code_info = null;
-    if (!empty($form_data['coupon_code']) && empty($validation_errors['pepp_course']) && empty($validation_errors['pepp_academic_year'])) {
+    if (!empty($form_data['coupon_code']) && $resolved_course && empty($validation_errors['general'])) {
         require_once __DIR__ . '/includes/referral_helper.php';
-        $__fee = course_fee($pdo, $form_data['pepp_course'], $form_data['pepp_academic_year']);
-        $__info = validate_code($pdo, $form_data['coupon_code'], $form_data['pepp_course'], $form_data['pepp_academic_year'], $__fee, $form_data['email'], $form_data['whatsapp_number']);
-        if ($__info['ok']) { $applied_code_info = $__info; }
-        else { $validation_errors['coupon_code'] = $__info['message']; }
+        $couponBasePaise = $locked_snapshot_paise !== null
+            ? $locked_snapshot_paise
+            : ($expired_quote_meta !== null ? $expired_quote_meta['quoted_paise'] : pepp_rupees_to_paise($resolved_course['total_fee']));
+        $__fee = pepp_paise_to_rupees($couponBasePaise);
+        $__info = validate_code(
+            $pdo,
+            $form_data['coupon_code'],
+            $form_data['pepp_course'],
+            $form_data['pepp_academic_year'],
+            $__fee,
+            $form_data['email'],
+            $form_data['whatsapp_number'],
+            (int)$resolved_course['id']
+        );
+        if ($__info['ok']) {
+            $applied_code_info = $__info;
+        } else {
+            $validation_errors['coupon_code'] = $__info['message'];
+        }
     }
     
     if ($form_data['mobile_same_whatsapp'] === 'no' && empty($form_data['mobile_number'])) {
@@ -264,76 +495,132 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
     
-    // Handle file uploads with session persistence
-    $payment_screenshot_path = $_SESSION['temp_payment_screenshot_path'] ?? '';
-    if (isset($_FILES['payment_screenshot']) && $_FILES['payment_screenshot']['error'] === UPLOAD_ERR_OK) {
-        $new_path = handle_file_upload_with_replace('payment_screenshot', 'payments', $payment_screenshot_path ?: null, ['jpg', 'jpeg', 'png', 'webp', 'pdf']);
-        if ($new_path) {
-            $payment_screenshot_path = $new_path;
-            $_SESSION['temp_payment_screenshot_path'] = $payment_screenshot_path;
-        }
-    }
-    if (empty($payment_screenshot_path)) {
-        $validation_errors['payment_screenshot'] = 'Payment screenshot is required';
-    }
+    // File upload checks moved above fee quote verification so payment-made state is known accurately.
 
-    $photo_upload_path = $_SESSION['temp_photo_upload_path'] ?? '';
-    if (isset($_FILES['photo_upload']) && $_FILES['photo_upload']['error'] === UPLOAD_ERR_OK) {
-        $new_path = handle_file_upload_with_replace('photo_upload', 'photos', $photo_upload_path ?: null, ['jpg', 'jpeg', 'png', 'webp']);
-        if ($new_path) {
-            $photo_upload_path = $new_path;
-            $_SESSION['temp_photo_upload_path'] = $photo_upload_path;
-        }
-    }
-    if (empty($photo_upload_path)) {
-        $validation_errors['photo_upload'] = 'Student photo is required';
-    }
-    
-    if (empty($validation_errors)) {
+    if (empty($validation_errors) && $resolved_course) {
         try {
-            $user_id = 'PEPP' . date('Y') . str_pad(rand(1, 9999), 4, '0', STR_PAD_LEFT);
-            
+            $user_id = 'PEPP' . date('Y') . str_pad((string)random_int(1, 9999), 4, '0', STR_PAD_LEFT);
+            $nowSql = pepp_fee_now_sql($pdo);
+            $hasSnapshotSchema = pepp_fee_column_exists($pdo, 'users', 'course_fee_snapshot');
+
             $pdo->beginTransaction();
 
-            $stmt = $pdo->prepare("
-                INSERT INTO users (
-                    name, gender, date_of_birth, whatsapp_country_code, whatsapp_number, 
-                    mobile_same_as_whatsapp, mobile_number, emergency_contact, email,
-                    college_school, course, university_board, remaining_semesters,
-                    postal_address, postal_pincode, state, district, place_post_office,
-                    pepp_course, pepp_academic_year, paid_amount, paid_date,
-                    payment_screenshot, user_photo, instagram_id, how_know_pepp,
-                    terms_agreed, user_id, ip_address, phone,
-                    applied_coupon, referral_code, coupon_discount, submit_datetime
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
-            ");
-            
-            $stmt->execute([
-                $form_data['name'], $form_data['gender'], $form_data['date_of_birth'],
-                $form_data['whatsapp_country_code'], $form_data['whatsapp_number'],
-                $form_data['mobile_same_whatsapp'], $form_data['mobile_number'],
-                $form_data['emergency_contact'], $form_data['email'],
-                $form_data['college_school'], $form_data['course'], $form_data['university_board'],
-                implode(',', $form_data['remaining_semesters']),
-                $form_data['postal_address'], $form_data['postal_pincode'],
-                $form_data['state'], $form_data['district'], $form_data['place_post_office'],
-                $form_data['pepp_course'], $form_data['pepp_academic_year'],
-                $form_data['paid_amount'], $form_data['paid_date'],
-                $payment_screenshot_path, $photo_upload_path,
-                $form_data['instagram_id'], $form_data['how_know_pepp'],
-                $form_data['terms_agreed'], $user_id, $_SERVER['REMOTE_ADDR'],
-                ($form_data['mobile_number'] !== '' ? $form_data['mobile_number'] : $form_data['whatsapp_number']),
-                ($applied_code_info && $applied_code_info['kind'] === 'coupon') ? $applied_code_info['coupon_code'] : ($form_data['coupon_code'] ?: null),
-                ($applied_code_info && $applied_code_info['kind'] === 'referral') ? $applied_code_info['referral_code'] : null,
-                $applied_code_info ? $applied_code_info['discount'] : 0
-            ]);
-            
+            // Re-read course inside transaction with shared lock to prevent stale concurrent writes
+            $txCourse = pepp_resolve_course($pdo, (int)$resolved_course['id'], $form_data['pepp_course'], $form_data['pepp_academic_year'], true, 'FOR SHARE');
+            if (!$txCourse) {
+                throw new RuntimeException('Selected course is no longer active.');
+            }
+
+            // Re-check email / WhatsApp / quote_id duplicates atomically inside transaction
+            $dupEmailTx = $pdo->prepare("SELECT COUNT(*) FROM users WHERE LOWER(email) = ? AND pepp_course = ? AND pepp_academic_year = ?");
+            $dupEmailTx->execute([$form_data['email'], $form_data['pepp_course'], $form_data['pepp_academic_year']]);
+            if ((int)$dupEmailTx->fetchColumn() > 0) {
+                throw new RuntimeException('This email is already registered for this course in the selected academic year.');
+            }
+            $dupWaTx = $pdo->prepare("SELECT COUNT(*) FROM users WHERE whatsapp_number = ? AND pepp_course = ? AND pepp_academic_year = ?");
+            $dupWaTx->execute([$form_data['whatsapp_number'], $form_data['pepp_course'], $form_data['pepp_academic_year']]);
+            if ((int)$dupWaTx->fetchColumn() > 0) {
+                throw new RuntimeException('This WhatsApp number is already registered for this course in the selected academic year.');
+            }
+
+            $paidDecimal = pepp_paise_to_decimal_str(pepp_rupees_to_paise($form_data['paid_amount']));
+            $discDecimal = pepp_paise_to_decimal_str(pepp_rupees_to_paise($applied_code_info ? $applied_code_info['discount'] : 0));
+
+            if ($hasSnapshotSchema) {
+                $lockedAtVal = ($locked_snapshot_paise !== null) ? date('Y-m-d H:i:s') : null;
+                $stmt = $pdo->prepare("
+                    INSERT INTO users (
+                        name, gender, date_of_birth, whatsapp_country_code, whatsapp_number,
+                        mobile_same_as_whatsapp, mobile_number, emergency_contact, email,
+                        college_school, course, university_board, remaining_semesters,
+                        postal_address, postal_pincode, state, district, place_post_office,
+                        pepp_course, course_id, pepp_academic_year,
+                        course_fee_snapshot, course_fee_locked_at, course_fee_source,
+                        fee_review_required, fee_review_reason, registration_quote_id,
+                        paid_amount, paid_date,
+                        payment_screenshot, user_photo, instagram_id, how_know_pepp,
+                        terms_agreed, user_id, ip_address, phone,
+                        applied_coupon, referral_code, coupon_discount, submit_datetime
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, {$nowSql})
+                ");
+                $stmt->execute([
+                    $form_data['name'], $form_data['gender'], $form_data['date_of_birth'],
+                    $form_data['whatsapp_country_code'], $form_data['whatsapp_number'],
+                    $form_data['mobile_same_whatsapp'], $form_data['mobile_number'],
+                    $form_data['emergency_contact'], $form_data['email'],
+                    $form_data['college_school'], $form_data['course'], $form_data['university_board'],
+                    implode(',', (array)$form_data['remaining_semesters']),
+                    $form_data['postal_address'], $form_data['postal_pincode'],
+                    $form_data['state'], $form_data['district'], $form_data['place_post_office'],
+                    $txCourse['course_name'], (int)$txCourse['id'], $form_data['pepp_academic_year'],
+                    $locked_snapshot_paise !== null ? pepp_paise_to_decimal_str($locked_snapshot_paise) : null,
+                    $lockedAtVal,
+                    $locked_fee_source,
+                    $locked_fee_review_required,
+                    $locked_fee_review_reason,
+                    $locked_quote_id,
+                    $paidDecimal, $form_data['paid_date'],
+                    $payment_screenshot_path, $photo_upload_path,
+                    $form_data['instagram_id'], $form_data['how_know_pepp'],
+                    $form_data['terms_agreed'], $user_id, $_SERVER['REMOTE_ADDR'] ?? null,
+                    ($form_data['mobile_number'] !== '' ? $form_data['mobile_number'] : $form_data['whatsapp_number']),
+                    ($applied_code_info && $applied_code_info['kind'] === 'coupon') ? $applied_code_info['coupon_code'] : ($form_data['coupon_code'] ?: null),
+                    ($applied_code_info && $applied_code_info['kind'] === 'referral') ? $applied_code_info['referral_code'] : null,
+                    $discDecimal,
+                ]);
+            } else {
+                $stmt = $pdo->prepare("
+                    INSERT INTO users (
+                        name, gender, date_of_birth, whatsapp_country_code, whatsapp_number,
+                        mobile_same_as_whatsapp, mobile_number, emergency_contact, email,
+                        college_school, course, university_board, remaining_semesters,
+                        postal_address, postal_pincode, state, district, place_post_office,
+                        pepp_course, pepp_academic_year, paid_amount, paid_date,
+                        payment_screenshot, user_photo, instagram_id, how_know_pepp,
+                        terms_agreed, user_id, ip_address, phone,
+                        applied_coupon, referral_code, coupon_discount, submit_datetime
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, {$nowSql})
+                ");
+                $stmt->execute([
+                    $form_data['name'], $form_data['gender'], $form_data['date_of_birth'],
+                    $form_data['whatsapp_country_code'], $form_data['whatsapp_number'],
+                    $form_data['mobile_same_whatsapp'], $form_data['mobile_number'],
+                    $form_data['emergency_contact'], $form_data['email'],
+                    $form_data['college_school'], $form_data['course'], $form_data['university_board'],
+                    implode(',', (array)$form_data['remaining_semesters']),
+                    $form_data['postal_address'], $form_data['postal_pincode'],
+                    $form_data['state'], $form_data['district'], $form_data['place_post_office'],
+                    $txCourse['course_name'], $form_data['pepp_academic_year'],
+                    $paidDecimal, $form_data['paid_date'],
+                    $payment_screenshot_path, $photo_upload_path,
+                    $form_data['instagram_id'], $form_data['how_know_pepp'],
+                    $form_data['terms_agreed'], $user_id, $_SERVER['REMOTE_ADDR'] ?? null,
+                    ($form_data['mobile_number'] !== '' ? $form_data['mobile_number'] : $form_data['whatsapp_number']),
+                    ($applied_code_info && $applied_code_info['kind'] === 'coupon') ? $applied_code_info['coupon_code'] : ($form_data['coupon_code'] ?: null),
+                    ($applied_code_info && $applied_code_info['kind'] === 'referral') ? $applied_code_info['referral_code'] : null,
+                    $discDecimal,
+                ]);
+            }
+
             $inserted_id = $pdo->lastInsertId();
+
+            if ($locked_fee_review_required === 1) {
+                pepp_insert_student_fee_revision($pdo, [
+                    'user_id'                 => $user_id,
+                    'revision_type'           => 'expired_quote_review',
+                    'old_course_id'           => (int)$txCourse['id'],
+                    'new_course_id'           => (int)$txCourse['id'],
+                    'old_course_fee_snapshot' => $expired_quote_meta['quoted_paise'] ?? null,
+                    'new_course_fee_snapshot' => null,
+                    'reason'                  => $locked_fee_review_reason ?: 'Expired registration quote with payment submitted; awaiting financial review.',
+                    'admin_username'          => 'system_registration',
+                ]);
+            }
 
             // Record coupon/referral use (and create a pending referral earning)
             if ($applied_code_info && $applied_code_info['ok']) {
                 require_once __DIR__ . '/includes/referral_helper.php';
-                record_code_use($pdo, $applied_code_info, $user_id, $form_data['name'], $form_data['email'], $form_data['whatsapp_number'], (float)$form_data['paid_amount']);
+                record_code_use($pdo, $applied_code_info, $user_id, $form_data['name'], $form_data['email'], $form_data['whatsapp_number'], (float)$paidDecimal);
             }
 
             $pdo->commit();
@@ -418,12 +705,41 @@ try {
     $all_active_courses = $stmt->fetchAll(PDO::FETCH_ASSOC);
 } catch (Exception $e) {}
 
-// Fee lookup map: "course||year" => total_fee (used to auto-show the fee)
+// Fee & signed 30-minute quote lookup map: "course||year" => quote payload (OD-CF-2)
 $fee_map = [];
+$quote_map = [];
 try {
-    foreach ($pdo->query("SELECT course_name, academic_year, total_fee FROM pepp_courses") as $r) {
-        $fee_map[$r['course_name'] . '||' . $r['academic_year']] = (float)$r['total_fee'];
-        if (!isset($fee_map[$r['course_name'] . '||'])) $fee_map[$r['course_name'] . '||'] = (float)$r['total_fee'];
+    $allCourseRows = $pdo->query("SELECT id, course_name, academic_year, total_fee, status FROM pepp_courses WHERE status = 'active'")->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($allCourseRows as $r) {
+        $feeVal = (float)$r['total_fee'];
+        $fee_map[$r['course_name'] . '||' . $r['academic_year']] = $feeVal;
+        if (!isset($fee_map[$r['course_name'] . '||'])) {
+            $fee_map[$r['course_name'] . '||'] = $feeVal;
+        }
+        if ($r['academic_year'] === 'All years') {
+            foreach ($academic_years as $ayRow) {
+                $ayName = (string)$ayRow['year'];
+                $k = $r['course_name'] . '||' . $ayName;
+                if (!isset($quote_map[$k])) {
+                    $q = pepp_issue_registration_fee_quote($r, $ayName);
+                    $quote_map[$k] = [
+                        'course_id'  => $q['course_id'],
+                        'fee'        => $q['fee_rupees'],
+                        'token'      => $q['token'],
+                        'expires_at' => $q['expires_at'],
+                    ];
+                }
+            }
+        } else {
+            $k = $r['course_name'] . '||' . $r['academic_year'];
+            $q = pepp_issue_registration_fee_quote($r, (string)$r['academic_year']);
+            $quote_map[$k] = [
+                'course_id'  => $q['course_id'],
+                'fee'        => $q['fee_rupees'],
+                'token'      => $q['token'],
+                'expires_at' => $q['expires_at'],
+            ];
+        }
     }
 } catch (Exception $e) {}
 
@@ -1922,11 +2238,18 @@ $country_codes = [
                 </div>
                 <div class="sec-body">
 
+                    <!-- Server-signed 30-minute registration fee quote fields (OD-CF-2) -->
+                    <input type="hidden" name="fee_quote_token" id="fee_quote_token" value="<?php echo htmlspecialchars($form_data['fee_quote_token'] ?? '', ENT_QUOTES, 'UTF-8'); ?>">
+                    <input type="hidden" name="pepp_course_id" id="pepp_course_id" value="<?php echo (int)($form_data['pepp_course_id'] ?? 0); ?>">
+
                     <!-- Auto course fee + coupon -->
                     <div id="fee-box" class="fee-box" style="display:none;">
                         <div class="fee-row"><span>Course Fee</span><span id="fee-amount">₹0</span></div>
                         <div class="fee-row fee-discount" id="fee-discount-row" style="display:none;"><span id="fee-discount-label">Discount</span><span id="fee-discount">-₹0</span></div>
                         <div class="fee-row fee-total"><span>Total Payable</span><span id="fee-payable">₹0</span></div>
+                        <div id="fee-quote-note" style="font-size:0.74rem; color:#6b7280; margin-top:6px; display:none;">
+                            <i class="fas fa-lock"></i> Quoted fee locked for 30 minutes while you complete registration.
+                        </div>
                     </div>
 
                     <div class="row g-3" style="margin-bottom:4px;">
@@ -2519,9 +2842,13 @@ $country_codes = [
 // ── Course fee auto-display + coupon/referral apply ──
 (function () {
     var feeMap = <?php echo json_encode($fee_map, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP); ?>;
+    var quoteMap = <?php echo json_encode($quote_map, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP); ?>;
     var activeCourses = <?php echo json_encode($all_active_courses, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP); ?>;
     var courseSel = document.querySelector('select[name="pepp_course"]');
     var yearSel   = document.querySelector('select[name="pepp_academic_year"]');
+    var quoteTokenInput = document.getElementById('fee_quote_token');
+    var courseIdInput   = document.getElementById('pepp_course_id');
+    var quoteNoteEl     = document.getElementById('fee-quote-note');
     var codeInput = document.getElementById('coupon_code');
     var applyBtn  = document.getElementById('apply-code-btn');
     var paidInput = document.querySelector('input[name="paid_amount"]');
@@ -2643,9 +2970,40 @@ $country_codes = [
             });
     }
 
+    function syncQuoteFromSelection(forceFetch) {
+        var c = courseSel ? courseSel.value : '', y = yearSel ? yearSel.value : '';
+        if (!c || !y) {
+            if (quoteTokenInput) quoteTokenInput.value = '';
+            if (courseIdInput) courseIdInput.value = '0';
+            if (quoteNoteEl) quoteNoteEl.style.display = 'none';
+            return;
+        }
+        var key = c + '||' + y;
+        var q = quoteMap[key];
+        if (!forceFetch && q && q.token) {
+            if (quoteTokenInput) quoteTokenInput.value = q.token;
+            if (courseIdInput) courseIdInput.value = String(q.course_id || 0);
+            if (quoteNoteEl) quoteNoteEl.style.display = 'block';
+            return;
+        }
+        fetch('register.php?fee_only=1&course=' + encodeURIComponent(c) + '&year=' + encodeURIComponent(y))
+            .then(function (r) { return r.json(); })
+            .then(function (d) {
+                if (d && d.quote_token) {
+                    quoteMap[key] = { course_id: d.course_id, fee: d.fee, token: d.quote_token, expires_at: d.quote_expires_at };
+                    feeMap[key] = d.fee;
+                    if (quoteTokenInput) quoteTokenInput.value = d.quote_token;
+                    if (courseIdInput) courseIdInput.value = String(d.course_id || 0);
+                    if (quoteNoteEl) quoteNoteEl.style.display = 'block';
+                    renderFee();
+                }
+            }).catch(function () {});
+    }
+
     function renderFee() {
         currentFee = lookupFee();
-        if (currentFee <= 0) { box.style.display = 'none'; return; }
+        var c = courseSel ? courseSel.value : '', y = yearSel ? yearSel.value : '';
+        if (!c) { box.style.display = 'none'; return; }
         box.style.display = 'block';
         feeAmt.textContent = inr(currentFee);
         if (currentDiscount > 0) {
@@ -2655,15 +3013,20 @@ $country_codes = [
             discRow.style.display = 'none';
         }
         payAmt.textContent = inr(Math.max(0, currentFee - currentDiscount));
+        if (c && y && quoteTokenInput && !quoteTokenInput.value) {
+            syncQuoteFromSelection(false);
+        }
     }
     function resetDiscount() { currentDiscount = 0; if (msg) { msg.textContent = ''; msg.className = 'code-msg'; } renderFee(); }
 
     if (courseSel) courseSel.addEventListener('change', function() {
+        syncQuoteFromSelection(false);
         resetDiscount();
         loadSuggestedOffers();
     });
     if (yearSel) yearSel.addEventListener('change', function () {
         // Re-validate an already-entered code against the new year
+        syncQuoteFromSelection(false);
         resetDiscount();
         loadSuggestedOffers();
         if (codeInput && codeInput.value.trim()) applyCode();
@@ -2677,11 +3040,17 @@ $country_codes = [
         applyBtn.disabled = true; applyBtn.textContent = '…';
         var qs = 'check_code=1&course=' + encodeURIComponent(c) + '&year=' + encodeURIComponent(y) +
                  '&code=' + encodeURIComponent(code) +
+                 '&quote_token=' + encodeURIComponent(quoteTokenInput ? quoteTokenInput.value : '') +
                  '&email=' + encodeURIComponent(emailInput ? emailInput.value : '') +
                  '&whatsapp=' + encodeURIComponent(waInput ? waInput.value : '');
         fetch('register.php?' + qs).then(function (r) { return r.json(); }).then(function (d) {
             applyBtn.disabled = false; applyBtn.textContent = 'Apply';
-            currentFee = d.fee || currentFee;
+            if (d.quote_token && quoteTokenInput) quoteTokenInput.value = d.quote_token;
+            if (d.course_id && courseIdInput) courseIdInput.value = String(d.course_id);
+            if (typeof d.fee === 'number') {
+                currentFee = d.fee;
+                feeMap[c + '||' + y] = d.fee;
+            }
             if (d.ok) {
                 currentDiscount = d.discount || 0;
                 msg.textContent = d.message; msg.className = 'code-msg ok';

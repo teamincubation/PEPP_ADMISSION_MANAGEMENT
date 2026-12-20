@@ -1,6 +1,7 @@
 <?php
 require_once '../../../includes/auth.php';
 require_once '../../../config/database.php';
+require_once '../../../includes/fee_service.php';
 if (!can_access('whatsapp-inbox') && !can_access('communication')) {
     http_response_code(403);
     echo json_encode(['success' => false, 'error' => 'Access Denied: WhatsApp Inbox permission required.']);
@@ -28,16 +29,10 @@ try {
         exit;
     }
 
-    $collected = (float)($student['paid_amount'] ?? 0);
-    try {
-        $instStmt = $pdo->prepare("
-            SELECT COALESCE(SUM(COALESCE(paid_amount, amount)), 0)
-            FROM instalment_details 
-            WHERE user_id = ? AND status IN ('approved', 'paid')
-        ");
-        $instStmt->execute([$student['user_id']]);
-        $collected += (float)$instStmt->fetchColumn();
-    } catch (Exception $e) {}
+    $fin = pepp_resolve_student_financials($pdo, $student);
+    $collected    = $fin['collected_amount'];
+    $totalPayable = $fin['net_payable'] !== null ? $fin['net_payable'] : 0.0;
+    $balance      = $fin['outstanding_balance'] !== null ? $fin['outstanding_balance'] : 0.0;
 
     $nextDueDate = 'N/A';
     try {
@@ -52,9 +47,6 @@ try {
             $nextDueDate = date('d M Y', strtotime($dueDateVal));
         }
     } catch (Exception $e) {}
-
-    $totalPayable = (float)($student['total_fee'] ?? 0);
-    $balance = max(0, $totalPayable - $collected);
 
     // Fetch active/pending/failed queue items for this student
     $queueItems = [];

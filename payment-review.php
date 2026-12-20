@@ -3,6 +3,7 @@ require_once 'includes/auth.php';
 require_once 'config/database.php';
 require_permission('installments');
 require_once 'includes/invoice_helper.php';
+require_once 'includes/fee_service.php';
 
 /* Installment payment review.
    Fixes vs the old version:
@@ -37,17 +38,25 @@ function load_request($pdo, $id) {
                u.whatsapp_country_code, u.whatsapp_number,
                u.pepp_course, u.pepp_academic_year,
                u.paid_amount AS registration_payment,
-               u.total_fee, u.discount_amount, u.payment_plan,
+               u.total_fee, u.discount_amount, u.payment_plan, u.status AS user_status,
                u.course_duration_date AS current_access_end,
-               pc.total_fee AS course_fee,
                DATEDIFF(CURDATE(), i.due_date) AS days_overdue
         FROM instalment_details i
         JOIN users u ON u.user_id = i.user_id
-        LEFT JOIN pepp_courses pc ON pc.course_name = u.pepp_course
         WHERE i.id = ?
+        LIMIT 1
     ");
     $stmt->execute([$id]);
-    return $stmt->fetch();
+    $row = $stmt->fetch(PDO::FETCH_ASSOC);
+    if (!$row) {
+        return false;
+    }
+    $fullStudent = pepp_load_student_with_course($pdo, (string)$row['user_id']);
+    if ($fullStudent) {
+        $row['course_fee'] = $fullStudent['catalogue_course_fee'];
+        $row['_student_row'] = $fullStudent;
+    }
+    return $row;
 }
 
 try {
@@ -93,11 +102,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
                 if (!$payment_account) throw new Exception('Please select the payment account that received the money.');
                 if (!$new_access_end)  throw new Exception('Please set the new course access end date.');
-                if ($received_amount <= 0) throw new Exception('Received amount must be greater than zero.');
+                $received_paise = pepp_parse_non_negative_paise($_POST['received_amount'] ?? $req['amount'], 'Received amount');
+                if ($received_paise <= 0) throw new Exception('Received amount must be greater than zero.');
+                $received_amount = pepp_paise_to_rupees($received_paise);
+                $received_dec    = pepp_paise_to_decimal_str($received_paise);
+
+                $lockSql = pepp_fee_for_update($pdo);
+                $nowSql  = pepp_fee_now_sql($pdo);
 
                 $pdo->beginTransaction();
 
-                // 1. Approve the installment, record the received amount
+                // Lock users -> instalment_details to prevent concurrent double-approval
+                $stLockU = $pdo->prepare("SELECT * FROM users WHERE user_id = ? LIMIT 1{$lockSql}");
+                $stLockU->execute([$req['user_id']]);
+                $lockedStudent = $stLockU->fetch(PDO::FETCH_ASSOC);
+
+                $stLockI = $pdo->prepare("SELECT * FROM instalment_details WHERE id = ? LIMIT 1{$lockSql}");
+                $stLockI->execute([$request_id]);
+                $lockedInst = $stLockI->fetch(PDO::FETCH_ASSOC);
+                if (!$lockedInst || ($lockedInst['status'] ?? '') !== 'pending' || empty($lockedInst['paid_date'])) {
+                    throw new Exception('This installment has already been processed.');
+                }
+
+                // 1. Approve the installment, record the exact received amount
                 $stmt = $pdo->prepare("
                     UPDATE instalment_details SET
                         status = 'approved',
@@ -106,13 +133,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         payment_account_id = ?,
                         admin_remarks = ?,
                         approved_by = ?,
-                        approved_at = NOW(),
+                        approved_at = {$nowSql},
                         rejected_by = NULL,
                         rejected_at = NULL,
-                        updated_at = NOW()
+                        updated_at = {$nowSql}
                     WHERE id = ?
                 ");
-                $stmt->execute([$received_amount, $payment_mode, $payment_account, $admin_remarks, $admin_username, $request_id]);
+                $stmt->execute([$received_dec, $payment_mode, $payment_account, $admin_remarks, $admin_username, $request_id]);
 
                 // 2. Extend course access. IMPORTANT: users.paid_amount is NOT
                 //    touched - installment revenue is summed from
@@ -142,6 +169,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 reactivate_student_if_access_valid($pdo, $req['user_id'], $admin_username, 'Access valid after installment payment approval');
 
                 $pdo->commit();
+
+                // Compute authoritative post-approval remaining balance for receipt context
+                $postStudent = pepp_load_student_with_course($pdo, (string)$req['user_id']);
+                $postFin = $postStudent ? pepp_resolve_student_financials($pdo, $postStudent) : null;
+                $remaining = ($postFin && $postFin['outstanding_balance'] !== null) ? $postFin['outstanding_balance'] : 0;
 
                 status_log($pdo, $req['user_id'], 'payment_pending', 'payment_approved',
                     "Installment #{$req['instalment_number']} approved - ₹" . number_format($received_amount, 2) . " - access until {$new_access_end}", $admin_username);
@@ -272,6 +304,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 $pdo->commit();
 
+                // Compute authoritative post-approval remaining balance for receipt context
+                $postStudent = pepp_load_student_with_course($pdo, (string)$req['user_id']);
+                $postFin = $postStudent ? pepp_resolve_student_financials($pdo, $postStudent) : null;
+                $remaining = ($postFin && $postFin['outstanding_balance'] !== null) ? $postFin['outstanding_balance'] : 0;
+
                 status_log($pdo, $req['user_id'], 'payment_pending', 'payment_rejected',
                     "Installment #{$req['instalment_number']} rejected - {$admin_remarks}", $admin_username);
                 track_record($pdo, $req['user_id'], 'installment_rejected',
@@ -338,16 +375,13 @@ try {
     $history = $stmt->fetchAll();
 } catch (Exception $e) {}
 
-// Money summary (registration + approved installments; never double-counted)
-$inst_paid = 0.0;
-foreach ($history as $h) {
-    if (in_array($h['status'], ['approved', 'paid'], true)) $inst_paid += (float)($h['paid_amount'] ?: $h['amount']);
-}
-$collected   = (float)$req['registration_payment'] + $inst_paid;
-$net_payable = (float)$req['total_fee'] > 0
-    ? (float)$req['total_fee']
-    : max(0, (float)($req['course_fee'] ?? 0) - (float)$req['discount_amount']);
-$balance = max(0, $net_payable - $collected);
+// Authoritative money summary via fee_service.php (supports ₹0.00 scholarships & locked snapshots)
+$studentObjForFin = $req['_student_row'] ?? pepp_load_student_with_course($pdo, (string)$req['user_id']);
+$fin = $studentObjForFin ? pepp_resolve_student_financials($pdo, $studentObjForFin, $history) : null;
+$inst_paid   = $fin ? $fin['inst_paid'] : 0.0;
+$collected   = $fin ? $fin['collected_amount'] : (float)$req['registration_payment'];
+$net_payable = ($fin && $fin['net_payable'] !== null) ? $fin['net_payable'] : 0.0;
+$balance     = ($fin && $fin['outstanding_balance'] !== null) ? $fin['outstanding_balance'] : 0.0;
 
 $st = $req['status'];
 $wasRejected = ($st === 'pending' && !$req['paid_date'] && $req['rejected_at']);

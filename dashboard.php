@@ -88,7 +88,7 @@ try {
 
     $active_courses     = (int)$pdo->query("SELECT COUNT(*) FROM pepp_courses WHERE status = 'active'")->fetchColumn();
 
-    // ── Outstanding across active students ──────────────────────
+    // ── Outstanding across active students (includes ₹0.00 scholarships cleanly; never uses live catalogue) ──
     $outstanding_total = (float)$pdo->query("
         SELECT COALESCE(SUM(GREATEST(0, u.total_fee - (u.paid_amount + COALESCE(x.inst_paid, 0)))), 0)
         FROM users u
@@ -96,8 +96,14 @@ try {
             SELECT user_id, SUM(COALESCE(paid_amount, amount)) AS inst_paid
             FROM instalment_details WHERE status IN ('approved','paid') GROUP BY user_id
         ) x ON x.user_id = u.user_id
-        WHERE u.status = 'approved' AND u.student_status = 'active' AND u.total_fee > 0
+        WHERE u.status = 'approved' AND u.student_status = 'active' AND u.total_fee >= 0
     ")->fetchColumn();
+
+    $fee_review_count = 0;
+    require_once __DIR__ . '/includes/fee_service.php';
+    if (pepp_fee_column_exists($pdo, 'users', 'fee_review_required')) {
+        $fee_review_count = (int)$pdo->query("SELECT COUNT(*) FROM users WHERE fee_review_required = 1")->fetchColumn();
+    }
 
     // ── Monthly collection report (last 6 months) ────────────────
     $stmt = $pdo->query("
@@ -170,6 +176,12 @@ include 'includes/admin_nav.php';
 
 <?php if ($stats_error): ?>
     <div class="alert alert-warn"><i class="fas fa-triangle-exclamation"></i><span><?php echo e($stats_error); ?></span></div>
+<?php endif; ?>
+<?php if (is_super_admin() && !empty($fee_review_count)): ?>
+    <div class="alert alert-warn" style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+        <span><i class="fas fa-scale-balanced"></i> <strong><?php echo (int)$fee_review_count; ?> student record(s)</strong> require historical course fee review or reconciliation.</span>
+        <a href="fee-reconciliation.php" class="btn btn-sm btn-outline"><i class="fas fa-arrow-right"></i> Open Fee Reconciliation</a>
+    </div>
 <?php endif; ?>
 
 <!-- ── STATS ── -->

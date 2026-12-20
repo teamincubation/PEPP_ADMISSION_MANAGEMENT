@@ -1,6 +1,7 @@
 <?php
 require_once 'includes/auth.php';
 require_super_admin();
+require_once 'includes/fee_service.php';
 
 /* Reports & Export - Super Admin only.
    On-screen summaries + one-click Excel (CSV, UTF-8 BOM) exports for:
@@ -84,15 +85,26 @@ function q_students_summary($pdo, $course = '', $year = '', $status = '') {
     return $stmt->fetch(PDO::FETCH_ASSOC) ?: ['row_count' => 0, 'total_collected' => 0, 'total_balance' => 0];
 }
 function q_courses($pdo) {
+    $hasCourseId = pepp_fee_column_exists($pdo, 'users', 'course_id');
+    // Join strictly by course_id (with deterministic year-scoped fallback for NULL course_id)
+    // so courses sharing a course_name across academic years NEVER double-count students or revenue!
+    $joinCond = $hasCourseId
+        ? "(u.course_id = pc.id OR (u.course_id IS NULL AND u.pepp_course = pc.course_name AND (pc.academic_year = 'All years' OR u.pepp_academic_year = pc.academic_year)))"
+        : "(u.pepp_course = pc.course_name AND (pc.academic_year = 'All years' OR u.pepp_academic_year = pc.academic_year))";
+
     return $pdo->query("
-        SELECT pc.course_name, pc.course_code, pc.course_type, pc.academic_year, pc.total_fee AS course_fee, pc.status,
+        SELECT pc.id, pc.course_name, pc.course_code, pc.course_type, pc.academic_year,
+               pc.total_fee AS course_fee, pc.status,
                COUNT(u.id) AS students,
                COALESCE(SUM(u.total_fee), 0) AS net_payable,
                COALESCE(SUM(u.paid_amount), 0) AS registration_collected,
                COALESCE(SUM(x.inst_paid), 0) AS installments_collected,
                COALESCE(SUM(GREATEST(0, u.total_fee - (u.paid_amount + COALESCE(x.inst_paid, 0)))), 0) AS outstanding
         FROM pepp_courses pc
-        LEFT JOIN users u ON u.pepp_course = pc.course_name AND u.status = 'approved' AND (u.student_status <> 'dropout' OR u.student_status IS NULL)
+        LEFT JOIN users u
+               ON {$joinCond}
+              AND u.status = 'approved'
+              AND (u.student_status <> 'dropout' OR u.student_status IS NULL)
         LEFT JOIN (SELECT user_id, SUM(COALESCE(paid_amount, amount)) AS inst_paid
                    FROM instalment_details WHERE status IN ('approved','paid') GROUP BY user_id) x
                ON x.user_id = u.user_id

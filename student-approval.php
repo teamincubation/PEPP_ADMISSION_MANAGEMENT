@@ -4,6 +4,7 @@ require_once 'config/database.php';
 require_permission('approvals');
 require_once 'includes/invoice_helper.php';
 require_once 'includes/avatar_helper.php';
+require_once 'includes/fee_service.php';
 
 /* ════════════════════════════════════════════════════════════════
    AJAX ACTIONS: approve / reject / delete  (JSON responses)
@@ -40,21 +41,42 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             exit;
         }
 
-        if ($action === 'approve') {
-            if (is_credential_restricted('financials')) {
-                echo json_encode(['success' => false, 'message' => 'Access Denied: You do not have permission to approve financial setups.']);
+        if ($action === 'confirm_pending_fee') {
+            if (!is_super_admin()) {
+                echo json_encode(['success' => false, 'message' => 'Access Denied: Only the Super Admin may confirm and lock an unresolved historical fee.']);
                 exit;
             }
-
-            if ($student['status'] === 'approved') {
-                echo json_encode(['success' => false, 'message' => 'This student application has already been approved.']);
+            try {
+                $res = pepp_revise_student_base_fee_tx($pdo, $user_id, [
+                    'mode'                 => 'reconcile',
+                    'proposed_gross_fee'   => $_POST['proposed_gross_fee'] ?? null,
+                    'revision_reason'      => $_POST['revision_reason'] ?? '',
+                    'evidence_ref'         => $_POST['evidence_ref'] ?? '',
+                    'confirm_fee_revision' => isset($_POST['confirm_fee_revision']) && $_POST['confirm_fee_revision'] === '1',
+                ], [
+                    'is_super_admin' => true,
+                    'admin_id'       => $_SESSION['admin_id'] ?? null,
+                    'admin_username' => $admin_username,
+                ]);
+                echo json_encode([
+                    'success' => true,
+                    'message' => 'Historical fee confirmed and locked at ₹' . number_format((float)$res['new_gross_fee'], 2) . '. You may now review and approve this student.',
+                ]);
+            } catch (InvalidArgumentException $e) {
+                echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            } catch (RuntimeException $e) {
+                echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            }
+            exit;
+        } elseif ($action === 'approve') {
+            if (is_credential_restricted('financials')) {
+                echo json_encode(['success' => false, 'message' => 'Access Denied: You do not have permission to approve financial setups.']);
                 exit;
             }
 
             $course_duration_date = $_POST['course_duration_date'] ?? '';
             $payment_mode    = $_POST['payment_mode'] ?? 'Online';
             $payment_account = !empty($_POST['payment_account_id']) ? (int)$_POST['payment_account_id'] : null;
-            $discount_amount = max(0, floatval($_POST['discount_amount'] ?? 0));
             $discount_remark = trim($_POST['discount_remark'] ?? '');
             $payment_plan    = $_POST['payment_plan'] ?? 'One Time';
             $peppkit         = ($_POST['peppkit_eligible'] ?? '') === 'Eligible' ? 'Eligible' : 'Not Eligible';
@@ -65,20 +87,126 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             $allowed_modes = ['Online', 'Cash', '100% Scholarship', 'Pay later'];
             if (!in_array($payment_mode, $allowed_modes, true)) $payment_mode = 'Online';
+            $allowed_plans = ['One Time', '2 Installments', '3 Installments', '4 Installments', '5 Installments'];
+            if (!in_array($payment_plan, $allowed_plans, true)) $payment_plan = 'One Time';
 
-            // Course fee from pepp_courses (source of truth)
-            $stmt = $pdo->prepare("SELECT total_fee FROM pepp_courses WHERE course_name = ? LIMIT 1");
-            $stmt->execute([$student['pepp_course']]);
-            $course_fee = (float)($stmt->fetchColumn() ?: 0);
-            $total_fee  = max(0, $course_fee - $discount_amount);
+            $discountPaise = pepp_parse_non_negative_paise($_POST['discount_amount'] ?? 0, 'Discount amount');
+            $hasSnapshotCol = pepp_fee_column_exists($pdo, 'users', 'course_fee_snapshot');
+            $hasCourseIdCol = pepp_fee_column_exists($pdo, 'users', 'course_id');
+            $nowSql = pepp_fee_now_sql($pdo);
+            $lockSql = pepp_fee_for_update($pdo);
 
             $pdo->beginTransaction();
+
+            // Lock student row inside approval transaction to prevent concurrent double-approval
+            $stLock = $pdo->prepare("SELECT * FROM users WHERE user_id = ? LIMIT 1{$lockSql}");
+            $stLock->execute([$user_id]);
+            $student = $stLock->fetch(PDO::FETCH_ASSOC);
+            if (!$student) {
+                $pdo->rollBack();
+                echo json_encode(['success' => false, 'message' => 'Student not found.']);
+                exit;
+            }
+            if (($student['status'] ?? '') === 'approved') {
+                $pdo->rollBack();
+                echo json_encode(['success' => false, 'message' => 'This student application has already been approved.']);
+                exit;
+            }
+
+            // OD-CF-3 / Locked Registration Fee: NEVER silently pull live pepp_courses.total_fee when snapshot schema is active!
+            $resolvedCourse = pepp_resolve_course(
+                $pdo,
+                ($hasCourseIdCol && !empty($student['course_id'])) ? (int)$student['course_id'] : null,
+                (string)($student['pepp_course'] ?? ''),
+                (string)($student['pepp_academic_year'] ?? '')
+            );
+            $resolvedCourseId = $resolvedCourse ? (int)$resolvedCourse['id'] : ($hasCourseIdCol && !empty($student['course_id']) ? (int)$student['course_id'] : null);
+
+            if ($hasSnapshotCol) {
+                $snapRaw = $student['course_fee_snapshot'] ?? null;
+                $revReq  = (int)($student['fee_review_required'] ?? 0);
+                if ($snapRaw === null || $snapRaw === '' || $revReq === 1) {
+                    $pdo->rollBack();
+                    echo json_encode([
+                        'success' => false,
+                        'message' => 'Approval blocked: This student\'s historical course fee snapshot is unresolved or flagged for financial review (OD-CF-3). A Super Admin must confirm and lock the agreed course fee first.',
+                    ]);
+                    exit;
+                }
+                $courseFeePaise = pepp_rupees_to_paise($snapRaw);
+            } else {
+                $courseFeePaise = $resolvedCourse ? pepp_rupees_to_paise($resolvedCourse['total_fee']) : 0;
+            }
+
+            if ($discountPaise > $courseFeePaise) {
+                $pdo->rollBack();
+                echo json_encode([
+                    'success' => false,
+                    'message' => 'Discount (' . pepp_format_paise_inr($discountPaise, true) . ') cannot exceed the student\'s locked course fee (' . pepp_format_paise_inr($courseFeePaise, true) . ').',
+                ]);
+                exit;
+            }
+
+            $totalFeePaise = max(0, $courseFeePaise - $discountPaise);
+            $regPaidPaise  = pepp_rupees_to_paise($student['paid_amount'] ?? 0);
+            $remainingPaise = max(0, $totalFeePaise - $regPaidPaise);
+
+            // Validate multi-installment schedule in exact integer paise (OD-CF-5)
+            $scheduleRows = [];
+            if ($payment_plan !== 'One Time') {
+                $num = (int)explode(' ', $payment_plan)[0];
+                $scheduledSumPaise = 0;
+                $prevDue = null;
+                for ($i = 2; $i <= $num; $i++) {
+                    $amtPaise = pepp_parse_non_negative_paise($_POST["installment_{$i}_amount"] ?? '', "Installment #{$i} amount");
+                    $due_date = trim((string)($_POST["installment_{$i}_due_date"] ?? ''));
+                    if ($remainingPaise > 0 && $amtPaise < 100) {
+                        $pdo->rollBack();
+                        echo json_encode(['success' => false, 'message' => "Installment #{$i} amount must be at least ₹1.00."]);
+                        exit;
+                    }
+                    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $due_date)) {
+                        $pdo->rollBack();
+                        echo json_encode(['success' => false, 'message' => "A valid due date is required for installment #{$i}."]);
+                        exit;
+                    }
+                    if ($prevDue !== null && $due_date < $prevDue) {
+                        $pdo->rollBack();
+                        echo json_encode(['success' => false, 'message' => "Due date for installment #{$i} cannot be earlier than the previous installment."]);
+                        exit;
+                    }
+                    $prevDue = $due_date;
+                    $scheduledSumPaise += $amtPaise;
+                    $scheduleRows[] = ['num' => $i, 'paise' => $amtPaise, 'due_date' => $due_date];
+                }
+                if ($scheduledSumPaise !== $remainingPaise) {
+                    $pdo->rollBack();
+                    echo json_encode([
+                        'success' => false,
+                        'message' => 'Scheduled installments (' . pepp_format_paise_inr($scheduledSumPaise, true) . ') must exactly equal the remaining balance (' . pepp_format_paise_inr($remainingPaise, true) . ').',
+                    ]);
+                    exit;
+                }
+            }
+
+            $discount_amount = pepp_paise_to_decimal_str($discountPaise);
+            $total_fee       = pepp_paise_to_decimal_str($totalFeePaise);
+
+            $courseIdSetSql = $hasCourseIdCol ? ', course_id = COALESCE(course_id, ?)' : '';
+            $updParams = [
+                $admin_username, $course_duration_date, $payment_mode, $payment_account,
+                $discount_amount, $discount_remark, $payment_plan, $peppkit, $total_fee,
+            ];
+            if ($hasCourseIdCol) {
+                $updParams[] = $resolvedCourseId;
+            }
+            $updParams[] = $user_id;
 
             $stmt = $pdo->prepare("
                 UPDATE users SET
                     status = 'approved',
                     approved_by = ?,
-                    approval_date = NOW(),
+                    approval_date = {$nowSql},
                     joined_date = COALESCE(joined_date, CURDATE()),
                     course_duration_date = ?,
                     payment_mode = ?,
@@ -89,31 +217,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     peppkit_eligible = ?,
                     total_fee = ?,
                     student_status = 'active',
-                    course_status = 'active'
+                    course_status = 'active'{$courseIdSetSql}
                 WHERE user_id = ?
             ");
-            $stmt->execute([
-                $admin_username, $course_duration_date, $payment_mode, $payment_account,
-                $discount_amount, $discount_remark, $payment_plan, $peppkit, $total_fee, $user_id
-            ]);
+            $stmt->execute($updParams);
 
             // Update discount_applied in coupon_redemptions to match the final discount if a redemption exists
-            $stmt = $pdo->prepare("UPDATE coupon_redemptions SET discount_applied = ? WHERE user_id = ?");
-            $stmt->execute([$discount_amount, $user_id]);
+            if (pepp_fee_table_exists($pdo, 'coupon_redemptions')) {
+                $stmt = $pdo->prepare("UPDATE coupon_redemptions SET discount_applied = ? WHERE user_id = ?");
+                $stmt->execute([$discount_amount, $user_id]);
+            }
 
             // Future installments (installment #1 = the registration payment, already paid)
             $created_installments = 0;
-            if ($payment_plan !== 'One Time') {
-                $num = (int)explode(' ', $payment_plan)[0];
+            if (!empty($scheduleRows)) {
                 $ins = $pdo->prepare("
                     INSERT INTO instalment_details (user_id, instalment_number, amount, due_date, status, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, 'pending', NOW(), NOW())
+                    VALUES (?, ?, ?, ?, 'pending', {$nowSql}, {$nowSql})
                 ");
-                for ($i = 2; $i <= $num; $i++) {
-                    $amount   = floatval($_POST["installment_{$i}_amount"] ?? 0);
-                    $due_date = $_POST["installment_{$i}_due_date"] ?? '';
-                    if ($amount > 0 && $due_date) {
-                        $ins->execute([$user_id, $i, $amount, $due_date]);
+                foreach ($scheduleRows as $sr) {
+                    if ($sr['paise'] > 0) {
+                        $ins->execute([$user_id, $sr['num'], pepp_paise_to_decimal_str($sr['paise']), $sr['due_date']]);
                         $created_installments++;
                     }
                 }
@@ -372,18 +496,29 @@ try {
         $appr_offset = ($appr_page - 1) * $appr_per_page;
     }
 
+    $hasSnapshotSchema = pepp_fee_column_exists($pdo, 'users', 'course_fee_snapshot');
+    $snapCols = $hasSnapshotSchema
+        ? ', u.course_id, u.course_fee_snapshot, u.course_fee_locked_at, u.course_fee_source, u.fee_review_required, u.fee_review_reason'
+        : '';
+
     $pending_students = $pdo->query("
-        SELECT u.user_id, u.name, u.email, u.whatsapp_country_code, u.whatsapp_number,
+        SELECT u.id, u.user_id, u.name, u.email, u.whatsapp_country_code, u.whatsapp_number,
                u.pepp_course, u.pepp_academic_year, u.paid_amount, u.paid_date,
-               u.payment_screenshot, u.user_photo, u.created_at,
-               u.applied_coupon, u.referral_code, u.coupon_discount,
-               pc.total_fee AS course_fee
+               u.payment_screenshot, u.user_photo, u.created_at, u.status,
+               u.applied_coupon, u.referral_code, u.coupon_discount{$snapCols}
         FROM users u
-        LEFT JOIN pepp_courses pc ON pc.course_name = u.pepp_course
         WHERE u.status = 'pending'
         ORDER BY u.created_at DESC
         LIMIT $appr_per_page OFFSET $appr_offset
-    ")->fetchAll();
+    ")->fetchAll(PDO::FETCH_ASSOC);
+
+    foreach ($pending_students as &$psRow) {
+        $fin = pepp_resolve_student_financials($pdo, $psRow, []);
+        $psRow['_fin'] = $fin;
+        $psRow['course_fee'] = $fin['enrolled_gross_fee'];
+        $psRow['catalogue_course_fee'] = $fin['catalogue_course_fee'];
+    }
+    unset($psRow);
 
     $payment_accounts = $pdo->query("SELECT id, account_name, account_type FROM payment_accounts WHERE status = 'active' ORDER BY account_name")->fetchAll();
 
@@ -557,8 +692,29 @@ include 'includes/admin_nav.php';
                         <div class="cell-sub"><?php echo e($s['whatsapp_country_code']); ?> <?php echo format_credential($s['whatsapp_number'], 'phone'); ?></div>
                     </td>
                     <td>
+                        <?php
+                            $sFin = $s['_fin'] ?? [];
+                            $sLockedFee = $sFin['enrolled_gross_fee'] ?? null;
+                            $sCatFee = $sFin['catalogue_course_fee'] ?? null;
+                            $sNeedsFeeReview = !empty($sFin['fee_unresolved']) && $hasSnapshotSchema;
+                        ?>
                         <div class="cell-main" style="font-size:.82rem;"><?php echo e($s['pepp_course']); ?></div>
-                        <div class="cell-sub"><?php echo e($s['pepp_academic_year']); ?> &middot; Fee <?php echo format_financial($s['course_fee'] ?? 0, 0); ?></div>
+                        <div class="cell-sub">
+                            <?php echo e($s['pepp_academic_year']); ?> &middot;
+                            <?php if ($sNeedsFeeReview): ?>
+                                <span class="badge amber" style="font-size:.68rem;" title="<?php echo e($sFin['fee_review_reason'] ?: 'Unresolved historical course fee'); ?>"><i class="fas fa-triangle-exclamation"></i> Fee Review Required</span>
+                                <?php if ($sCatFee !== null && !is_credential_restricted('financials')): ?>
+                                    <div style="margin-top:2px; font-size:.7rem;">Catalogue ref (not auto-accepted): <?php echo format_financial($sCatFee, 0); ?></div>
+                                <?php endif; ?>
+                            <?php else: ?>
+                                Locked Fee <?php echo format_financial($sLockedFee !== null ? $sLockedFee : ($sCatFee ?? 0), 0); ?>
+                                <?php if (!empty($sFin['historical_price_protected']) && !is_credential_restricted('financials')): ?>
+                                    <span class="badge blue" style="font-size:.65rem; margin-left:4px;" title="Protected at registration price; current catalogue fee is <?php echo e(format_financial($sCatFee, 0)); ?>">
+                                        <i class="fas fa-shield-halved"></i> Cat. <?php echo format_financial($sCatFee, 0); ?>
+                                    </span>
+                                <?php endif; ?>
+                            <?php endif; ?>
+                        </div>
                     </td>
                     <td>
                         <div class="cell-main"><?php echo format_financial($s['paid_amount'], 0); ?></div>
@@ -592,9 +748,28 @@ include 'includes/admin_nav.php';
                                          || str_starts_with($s_coup_upper, 'ALUM')
                                          || !empty($alumni_redemption_map[$s['user_id']]);
                         ?>
+                            <?php if ($sNeedsFeeReview): ?>
+                                <?php if (is_super_admin()): ?>
+                                    <button type="button" class="btn btn-sm btn-soft-amber" onclick='openConfirmFeeModal(<?php echo json_encode([
+                                        "user_id" => $s["user_id"],
+                                        "name" => $s["name"],
+                                        "course" => $s["pepp_course"],
+                                        "year" => $s["pepp_academic_year"],
+                                        "paid" => (float)$s["paid_amount"],
+                                        "catalogue_ref" => $sCatFee,
+                                        "reason" => $sFin["fee_review_reason"] ?? "",
+                                    ], JSON_HEX_APOS | JSON_HEX_QUOT); ?>)' title="Super Admin: Confirm and lock historical course fee before approving"><i class="fas fa-scale-balanced"></i> Confirm Fee</button>
+                                <?php else: ?>
+                                    <button type="button" class="btn btn-sm btn-outline" disabled title="Historical fee unresolved — Super Admin confirmation required before approval"><i class="fas fa-lock"></i> Review Needed</button>
+                                <?php endif; ?>
+                            <?php else: ?>
                             <button class="btn btn-sm btn-soft-green" onclick='openApproveModal(<?php echo json_encode([
                                 "user_id" => $s["user_id"], "name" => $s["name"],
-                                "course" => $s["pepp_course"], "fee" => (float)($s["course_fee"] ?? 0),
+                                "course" => $s["pepp_course"],
+                                "fee" => $sLockedFee !== null ? (float)$sLockedFee : (float)($sCatFee ?? 0),
+                                "catalogue_fee" => $sCatFee,
+                                "fee_source" => $sFin["course_fee_source"] ?? "registration",
+                                "historical_protected" => !empty($sFin["historical_price_protected"]),
                                 "paid" => (float)$s["paid_amount"],
                                 "applied_coupon" => $s["applied_coupon"] ?? "",
                                 "referral_code" => $s["referral_code"] ?? "",
@@ -602,6 +777,7 @@ include 'includes/admin_nav.php';
                                 "is_alumni" => $s_is_alumni,
                                 "lead_details" => $student_lead_map[$s["user_id"]] ?? null
                             ], JSON_HEX_APOS | JSON_HEX_QUOT); ?>)'><i class="fas fa-check"></i> Approve</button>
+                            <?php endif; ?>
                         <?php endif; ?>
                         <button class="btn btn-sm btn-soft-red" onclick="rejectStudent('<?php echo e($s['user_id']); ?>', '<?php echo e(addslashes($s['name'])); ?>')"><i class="fas fa-xmark"></i></button>
                         <?php if (can_delete()): ?><button class="btn btn-sm btn-outline" onclick="deleteStudent('<?php echo e($s['user_id']); ?>', '<?php echo e(addslashes($s['name'])); ?>')" title="Delete registration (Super Admin)"><i class="fas fa-trash"></i></button><?php endif; ?>
@@ -733,6 +909,50 @@ include 'includes/admin_nav.php';
     </div>
 </div>
 
+<?php if (is_super_admin()): ?>
+<!-- ── SUPER ADMIN: CONFIRM & LOCK HISTORICAL PENDING FEE MODAL (OD-CF-3) ── -->
+<div class="modal-backdrop" id="confirm-fee-modal">
+    <div class="modal" style="max-width:560px;">
+        <div class="modal-head">
+            <h3><i class="fas fa-scale-balanced" style="color:var(--amber-ink);"></i> Confirm &amp; Lock Historical Fee</h3>
+            <button type="button" class="modal-close" onclick="closeModal('confirm-fee-modal')"><i class="fas fa-xmark"></i></button>
+        </div>
+        <form id="confirm-fee-form" onsubmit="return submitConfirmPendingFee(event)">
+            <div class="modal-body">
+                <input type="hidden" name="user_id" id="cf-user-id">
+                <div class="alert alert-warn" style="margin-bottom:14px;">
+                    <i class="fas fa-triangle-exclamation"></i>
+                    <span id="cf-summary"></span>
+                </div>
+                <div id="cf-evidence-note" class="cell-sub" style="margin-bottom:12px; padding:10px 12px; border:1px solid var(--border); border-radius:8px; background:var(--surface);"></div>
+                <div class="form-grid">
+                    <div class="field">
+                        <label>Confirmed Agreed Gross Fee (₹) <span class="req">*</span></label>
+                        <input type="number" name="proposed_gross_fee" id="cf-gross-fee" min="0" step="0.01" required placeholder="Enter verified agreed fee">
+                    </div>
+                    <div class="field">
+                        <label>Evidence Reference (optional)</label>
+                        <input type="text" name="evidence_ref" id="cf-evidence-ref" placeholder="e.g. Receipt / WhatsApp confirmation">
+                    </div>
+                    <div class="field full">
+                        <label>Confirmation Reason <span class="req">*</span></label>
+                        <textarea name="revision_reason" id="cf-reason" rows="2" required minlength="5" placeholder="Explain how the historical fee was verified (min 5 characters)"></textarea>
+                    </div>
+                </div>
+                <label style="display:flex; align-items:flex-start; gap:8px; margin-top:10px; font-size:.82rem; font-weight:600; cursor:pointer;">
+                    <input type="checkbox" name="confirm_fee_revision" id="cf-confirm-cb" value="1" required style="margin-top:3px; width:16px; height:16px; accent-color:var(--accent);">
+                    <span>I confirm this is the student's verified agreed gross course fee and authorize recording it in the permanent fee revision audit log.</span>
+                </label>
+            </div>
+            <div class="modal-foot">
+                <button type="button" class="btn btn-outline" onclick="closeModal('confirm-fee-modal')">Cancel</button>
+                <button type="submit" class="btn btn-primary" id="cf-submit"><i class="fas fa-lock"></i> Confirm &amp; Lock Fee</button>
+            </div>
+        </form>
+    </div>
+</div>
+<?php endif; ?>
+
 <?php
 $extra_scripts = "<script>
 const CSRF = " . json_encode(csrf_token()) . ";
@@ -759,9 +979,12 @@ let currentStudent = null;
 function openApproveModal(s) {
     currentStudent = s;
     document.getElementById('ap-user-id').value = s.user_id;
-    document.getElementById('ap-summary').textContent =
-        s.name + ' - ' + s.course + ' · Course fee ₹' + s.fee.toLocaleString('en-IN') +
-        ' · Paid at registration ₹' + s.paid.toLocaleString('en-IN');
+    let feeText = s.name + ' - ' + s.course + ' · Locked Registration Fee ₹' + Number(s.fee || 0).toLocaleString('en-IN');
+    if (s.historical_protected && s.catalogue_fee !== null && s.catalogue_fee !== undefined) {
+        feeText += ' (Current catalogue: ₹' + Number(s.catalogue_fee).toLocaleString('en-IN') + ' — protected)';
+    }
+    feeText += ' · Paid at registration ₹' + Number(s.paid || 0).toLocaleString('en-IN');
+    document.getElementById('ap-summary').textContent = feeText;
     document.getElementById('approve-form').reset();
     document.getElementById('ap-user-id').value = s.user_id;
 
@@ -874,25 +1097,47 @@ function openApproveModal(s) {
     openModal('approve-modal');
 }
 
+function distributePaiseClient(remainingPaise, slots) {
+    if (slots <= 0) return [];
+    if (remainingPaise <= 0) return Array(slots).fill(0);
+    if (slots === 1) return [remainingPaise];
+    if (remainingPaise % 100 === 0) {
+        const totalRs = Math.floor(remainingPaise / 100);
+        const baseRs = Math.floor(totalRs / slots);
+        const remRs = totalRs - (baseRs * slots);
+        const parts = Array(slots).fill(baseRs * 100);
+        parts[slots - 1] += remRs * 100;
+        return parts;
+    }
+    const baseP = Math.floor(remainingPaise / slots);
+    const remP = remainingPaise - (baseP * slots);
+    const parts = Array(slots).fill(baseP);
+    parts[slots - 1] += remP;
+    return parts;
+}
+
 function renderInstallmentRows() {
     const plan = document.getElementById('ap-plan').value;
     const box  = document.getElementById('installment-rows');
     box.innerHTML = '';
     if (plan === 'One Time' || !currentStudent) return;
 
-    const n = parseInt(plan);
-    const discount = parseFloat(document.getElementById('ap-discount').value || 0);
-    const remaining = Math.max(0, currentStudent.fee - discount - currentStudent.paid);
-    const per = n > 1 ? Math.round(remaining / (n - 1)) : 0;
+    const n = parseInt(plan, 10);
+    const feePaise = Math.round(Number(currentStudent.fee || 0) * 100);
+    const discPaise = Math.round(Number(document.getElementById('ap-discount').value || 0) * 100);
+    const paidPaise = Math.round(Number(currentStudent.paid || 0) * 100);
+    const remainingPaise = Math.max(0, feePaise - discPaise - paidPaise);
+    const splits = distributePaiseClient(remainingPaise, Math.max(0, n - 1));
 
     let html = '<div class=\"alert alert-warn\" style=\"margin-bottom:10px;\"><i class=\"fas fa-circle-info\"></i><span>' +
-        'Installment #1 is the registration payment (₹' + currentStudent.paid.toLocaleString('en-IN') +
-        ', already paid). Schedule the remaining ₹' + remaining.toLocaleString('en-IN') + ' below.</span></div>';
+        'Installment #1 is the registration payment (₹' + (paidPaise / 100).toLocaleString('en-IN') +
+        ', already paid). Schedule the exact remaining ₹' + (remainingPaise / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 }) + ' below (must match to the exact paise).</span></div>';
     html += '<div class=\"form-grid\">';
     for (let i = 2; i <= n; i++) {
         const due = new Date(); due.setMonth(due.getMonth() + (i - 1));
+        const valRupees = ((splits[i - 2] || 0) / 100).toFixed(2).replace(/\\.00$/, '');
         html += '<div class=\"field\"><label>Installment #' + i + ' amount (₹)</label>' +
-                '<input type=\"number\" name=\"installment_' + i + '_amount\" min=\"0\" step=\"0.01\" value=\"' + per + '\" required></div>' +
+                '<input type=\"number\" name=\"installment_' + i + '_amount\" min=\"0\" step=\"0.01\" value=\"' + valRupees + '\" required></div>' +
                 '<div class=\"field\"><label>Installment #' + i + ' due date</label>' +
                 '<input type=\"date\" name=\"installment_' + i + '_due_date\" value=\"' + due.toISOString().slice(0, 10) + '\" required></div>';
     }
@@ -900,6 +1145,47 @@ function renderInstallmentRows() {
     box.innerHTML = html;
 }
 document.getElementById('ap-discount').addEventListener('input', renderInstallmentRows);
+
+function openConfirmFeeModal(s) {
+    const form = document.getElementById('confirm-fee-form');
+    if (!form) return;
+    form.reset();
+    document.getElementById('cf-user-id').value = s.user_id;
+    document.getElementById('cf-summary').textContent =
+        s.name + ' (' + s.user_id + ') — ' + s.course + ' (' + s.year + ') · Paid at registration: ₹' + Number(s.paid || 0).toLocaleString('en-IN');
+    let note = '<strong>Supporting Evidence (NOT auto-accepted):</strong> ';
+    if (s.catalogue_ref !== null && s.catalogue_ref !== undefined) {
+        note += 'Current live catalogue fee for this course is <strong>₹' + Number(s.catalogue_ref).toLocaleString('en-IN') + '</strong>.';
+    } else {
+        note += 'No active catalogue row matched automatically.';
+    }
+    if (s.reason) {
+        note += '<br><strong>Review Flag Reason:</strong> ' + s.reason.replace(/</g, '&lt;');
+    }
+    document.getElementById('cf-evidence-note').innerHTML = note;
+    document.getElementById('cf-gross-fee').value = '';
+    openModal('confirm-fee-modal');
+}
+
+function submitConfirmPendingFee(ev) {
+    ev.preventDefault();
+    const btn = document.getElementById('cf-submit');
+    btn.disabled = true;
+    btn.innerHTML = '<i class=\"fas fa-spinner fa-spin\"></i> Locking…';
+    const data = { action: 'confirm_pending_fee' };
+    new FormData(document.getElementById('confirm-fee-form')).forEach((v, k) => data[k] = v);
+    post(data).then(res => {
+        if (res.success) {
+            closeModal('confirm-fee-modal');
+            flash(res.message, true);
+            setTimeout(() => location.reload(), 900);
+        } else {
+            flash(res.message || 'Could not confirm historical fee.', false);
+        }
+    }).catch(() => flash('Network error. Please try again.', false))
+      .finally(() => { btn.disabled = false; btn.innerHTML = '<i class=\"fas fa-lock\"></i> Confirm &amp; Lock Fee'; });
+    return false;
+}
 
 function submitApproval(ev) {
     ev.preventDefault();

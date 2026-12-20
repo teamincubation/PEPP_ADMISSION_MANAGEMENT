@@ -51,30 +51,24 @@ if (isset($pdo) && pepp_tables_exist($pdo, ['coupons'])) {
     }
 }
 
-/** Net fee for a course in a given academic year (falls back to any year). */
-function course_fee($pdo, $course_name, $year = '') {
+require_once __DIR__ . '/fee_service.php';
+
+/** Net catalogue fee for a course in a given academic year (deterministic via fee_service). */
+function course_fee($pdo, $course_name, $year = '', $course_id = null) {
     try {
-        if ($year !== '') {
-            $stmt = $pdo->prepare("SELECT total_fee FROM pepp_courses WHERE course_name = ? AND (academic_year = ? OR academic_year = 'All years') ORDER BY CASE WHEN academic_year = ? THEN 0 ELSE 1 END LIMIT 1");
-            $stmt->execute([$course_name, $year, $year]);
-            $f = $stmt->fetchColumn();
-            if ($f !== false && $f !== null) return (float)$f;
-        }
-        $stmt = $pdo->prepare("SELECT total_fee FROM pepp_courses WHERE course_name = ? ORDER BY id DESC LIMIT 1");
-        $stmt->execute([$course_name]);
-        $f = $stmt->fetchColumn();
-        return $f !== false ? (float)$f : 0.0;
-    } catch (Exception $e) { return 0.0; }
+        $row = pepp_resolve_course($pdo, $course_id !== null ? (int)$course_id : null, (string)$course_name, (string)$year);
+        return $row ? (float)$row['total_fee'] : 0.0;
+    } catch (Throwable $e) {
+        return 0.0;
+    }
 }
 
 /**
  * Validate a code (referral or coupon) for a course/year/fee.
- * Returns an array:
- *   ['ok'=>bool, 'kind'=>'referral'|'coupon'|null, 'discount'=>float,
- *    'message'=>string, 'referral_code'=>?, 'coupon_code'=>?, 'program_id'=>?,
- *    'referee_id'=>?]
+ * Supports normalized coupon_course_scopes by course_id (survives course renames!)
+ * with legacy scope_course fallback, and exact integer-paise discount computation.
  */
-function validate_code($pdo, $code, $course_name, $year, $fee, $email = '', $whatsapp = '') {
+function validate_code($pdo, $code, $course_name, $year, $fee, $email = '', $whatsapp = '', $course_id = null) {
     $code = strtoupper(trim($code));
     $res = ['ok' => false, 'kind' => null, 'discount' => 0.0, 'message' => '', 'referral_code' => null,
             'coupon_code' => null, 'program_id' => null, 'referee_id' => null];
@@ -99,9 +93,11 @@ function validate_code($pdo, $code, $course_name, $year, $fee, $email = '', $wha
                     $stmt->execute([$code, $email, $whatsapp]);
                     if ((int)$stmt->fetchColumn() > 0) { $res['message'] = 'You have already used this referral code.'; return $res; }
                 }
-                $disc = min((float)$ref['user_discount'], $fee);
+                $feePaise = pepp_rupees_to_paise($fee);
+                $discPaise = min(pepp_rupees_to_paise($ref['user_discount']), $feePaise);
+                $disc = pepp_paise_to_rupees($discPaise);
                 $res = ['ok' => true, 'kind' => 'referral', 'discount' => $disc,
-                        'message' => 'Referral code applied - you save ₹' . number_format($disc, 0) . '.',
+                        'message' => 'Referral code applied - you save ' . pepp_format_paise_inr($discPaise) . '.',
                         'referral_code' => $ref['referral_code'], 'coupon_code' => null,
                         'program_id' => (int)$ref['prog_id'], 'referee_id' => (int)$ref['id']];
                 return $res;
@@ -121,13 +117,32 @@ function validate_code($pdo, $code, $course_name, $year, $fee, $email = '', $wha
                 if ($c['start_date'] && $today < $c['start_date']) { $res['message'] = 'This coupon is not active yet.'; return $res; }
                 if ($c['end_date'] && $today > $c['end_date']) { $res['message'] = 'This coupon has expired.'; return $res; }
                 if ($c['scope_year'] && $year !== '' && $c['scope_year'] !== $year) { $res['message'] = 'This coupon is for the ' . $c['scope_year'] . ' batch.'; return $res; }
-                if ($c['scope_course'] && $course_name !== '') {
-                     $courses_array = array_map('trim', explode(',', $c['scope_course']));
-                     if (!in_array($course_name, $courses_array, true)) {
-                         $res['message'] = 'This coupon is for a different course.';
-                         return $res;
-                     }
-                 }
+                // Course scope check: prefer normalized coupon_course_scopes by course_id (survives renames)
+                $scopeCheckedById = false;
+                if (pepp_fee_table_exists($pdo, 'coupon_course_scopes')) {
+                    $stScopes = $pdo->prepare("SELECT course_id FROM coupon_course_scopes WHERE coupon_id = ?");
+                    $stScopes->execute([(int)$c['id']]);
+                    $scopedCourseIds = array_map('intval', $stScopes->fetchAll(PDO::FETCH_COLUMN));
+                    if (!empty($scopedCourseIds)) {
+                        $scopeCheckedById = true;
+                        $resolvedCid = $course_id !== null ? (int)$course_id : 0;
+                        if ($resolvedCid <= 0 && $course_name !== '') {
+                            $cRowMatch = pepp_resolve_course($pdo, null, (string)$course_name, (string)$year);
+                            $resolvedCid = $cRowMatch ? (int)$cRowMatch['id'] : 0;
+                        }
+                        if ($resolvedCid <= 0 || !in_array($resolvedCid, $scopedCourseIds, true)) {
+                            $res['message'] = 'This coupon is for a different course.';
+                            return $res;
+                        }
+                    }
+                }
+                if (!$scopeCheckedById && $c['scope_course'] && $course_name !== '') {
+                    $courses_array = array_map('trim', explode(',', $c['scope_course']));
+                    if (!in_array($course_name, $courses_array, true)) {
+                        $res['message'] = 'This coupon is for a different course.';
+                        return $res;
+                    }
+                }
                 if ($c['usage_limit'] !== null && (int)$c['used_count'] >= (int)$c['usage_limit']) { $res['message'] = 'This coupon has reached its usage limit.'; return $res; }
                 if ($c['per_user_once'] && $email !== '') {
                     $stmt = $pdo->prepare("SELECT COUNT(*) FROM coupon_redemptions WHERE coupon_code = ? AND (email = ? OR whatsapp = ?)");
@@ -172,15 +187,20 @@ function validate_code($pdo, $code, $course_name, $year, $fee, $email = '', $wha
                     }
                 }
 
+                $feePaise = pepp_rupees_to_paise($fee);
                 if ($c['discount_type'] === 'percent') {
-                    $disc = $fee * (float)$c['discount_value'] / 100.0;
-                    if ($c['max_discount'] !== null) $disc = min($disc, (float)$c['max_discount']);
+                    $pctVal = (float)$c['discount_value'];
+                    $discPaise = (int)round(($feePaise * $pctVal) / 100.0);
+                    if ($c['max_discount'] !== null && $c['max_discount'] !== '') {
+                        $discPaise = min($discPaise, pepp_rupees_to_paise($c['max_discount']));
+                    }
                 } else {
-                    $disc = (float)$c['discount_value'];
+                    $discPaise = pepp_rupees_to_paise($c['discount_value']);
                 }
-                $disc = min($disc, $fee);
+                $discPaise = max(0, min($discPaise, $feePaise));
+                $disc = pepp_paise_to_rupees($discPaise);
                 $res = ['ok' => true, 'kind' => 'coupon', 'discount' => $disc,
-                        'message' => 'Coupon applied - you save ₹' . number_format($disc, 0) . '.',
+                        'message' => 'Coupon applied - you save ' . pepp_format_paise_inr($discPaise) . '.',
                         'referral_code' => null, 'coupon_code' => $c['code'],
                         'program_id' => null, 'referee_id' => null];
                 return $res;

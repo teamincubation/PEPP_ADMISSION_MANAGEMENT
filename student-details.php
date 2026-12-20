@@ -7,6 +7,7 @@ if (!can_access('students')) {
 if (file_exists(__DIR__ . '/includes/referral_helper.php')) {
     require_once __DIR__ . '/includes/referral_helper.php';
 }
+require_once __DIR__ . '/includes/fee_service.php';
 
 /* Self-healing database structure setup */
 try {
@@ -48,19 +49,10 @@ if ($user_id === '') {
 $message = '';
 $error   = '';
 
-// ── Load student ─────────────────────────────────────────────────
+// ── Load student (canonical course_id / year-scoped resolution, never unscoped course_name JOIN) ──
 if (!function_exists('load_student')) {
     function load_student($pdo, $user_id) {
-        $stmt = $pdo->prepare("
-            SELECT u.*, pc.total_fee AS course_fee, pc.course_type,
-                   pa.account_name AS payment_account_name
-            FROM users u
-            LEFT JOIN pepp_courses pc ON pc.course_name = u.pepp_course
-            LEFT JOIN payment_accounts pa ON pa.id = u.payment_account_id
-            WHERE u.user_id = ?
-        ");
-        $stmt->execute([$user_id]);
-        return $stmt->fetch();
+        return pepp_load_student_with_course($pdo, (string)$user_id, false);
     }
 }
 
@@ -81,18 +73,20 @@ if (!$student) {
     exit();
 }
 
-// Load all active courses for migration compatibility
+// Load all active courses for migration compatibility (same academic year or 'All years', excluding current course)
 $all_eligible_courses = [];
 try {
+    $curCid = !empty($student['course_id']) ? (int)$student['course_id'] : (int)($student['resolved_course_id'] ?? 0);
     $stmt_courses = $pdo->prepare("
         SELECT id, course_name, course_code, total_fee, course_type, academic_year
         FROM pepp_courses
         WHERE status = 'active'
-          AND academic_year = ?
+          AND (academic_year = ? OR academic_year = 'All years')
+          AND id <> ?
           AND course_name != ?
         ORDER BY course_name ASC
     ");
-    $stmt_courses->execute([$student['pepp_academic_year'], $student['pepp_course']]);
+    $stmt_courses->execute([$student['pepp_academic_year'], $curCid, $student['pepp_course']]);
     $all_eligible_courses = $stmt_courses->fetchAll(PDO::FETCH_ASSOC);
 } catch (Exception $e) {
     error_log("Failed to load courses for migration: " . $e->getMessage());
@@ -198,7 +192,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'updat
     }
 }
 
-/* ── POST: delete student (Super Admin only) / edit details ────── */
+/* ── POST: safe approval reversal (OD-CF-8 — Super Admin only; NEVER deletes invoices) ── */
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'revert_to_pending') {
     if (!csrf_verify()) {
         $error = 'Security token mismatch. Please retry.';
@@ -206,60 +200,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'rever
         $error = 'Only the Super Admin can revert an approved student to the pending list.';
     } else {
         try {
-            $pdo->beginTransaction();
-
-            // 1) Move the student back to the pending registration list and
-            //    undo every approval-time field.
-            $pdo->prepare("
-                UPDATE users SET
-                    status = 'pending',
-                    student_status = NULL,
-                    onboarding_status = NULL,
-                    approved_by = NULL,
-                    approval_date = NULL,
-                    joined_date = NULL,
-                    course_duration_date = NULL,
-                    total_fee = NULL,
-                    payment_plan = NULL,
-                    payment_mode = NULL,
-                    payment_account_id = NULL
-                WHERE user_id = ?
-            ")->execute([$user_id]);
-
-            // 2) Remove generated installments (created at approval). The
-            //    registration payment fields on the user row are kept.
-            $pdo->prepare("DELETE FROM instalment_details WHERE user_id = ?")->execute([$user_id]);
-            $pdo->prepare("DELETE FROM installment_configuration WHERE user_id = ?")->execute([$user_id]);
-
-            // 3) Undo onboarding.
-            $pdo->prepare("DELETE FROM student_onboarding WHERE user_id = ?")->execute([$user_id]);
-
-            if (function_exists('reset_referral_earning_for_user')) {
-                reset_referral_earning_for_user($pdo, $user_id);
-            }
-
-            // 4) Void any invoices generated for this student's payments
-            //    (registration + installments) so numbering stays clean only
-            //    if you re-approve; we delete the records here.
-            try { $pdo->prepare("DELETE FROM invoices WHERE user_id = ?")->execute([$user_id]); } catch (Exception $e) {}
-
-            // 5) Record the reversal.
-            $pdo->prepare("
-                INSERT INTO student_approval_history (user_id, action, approved_by, payment_mode, approval_date, notes)
-                VALUES (?, 'reverted', ?, 'Online', NOW(), ?)
-            ")->execute([$user_id, $admin_username, 'Approval reverted to pending by Super Admin']);
-
-            $pdo->commit();
-
-            status_log($pdo, $user_id, 'approved', 'pending', 'Reverted to pending by Super Admin', $admin_username);
-            track_record($pdo, $user_id, 'approval_reverted',
-                'Approved student reverted to pending - approval, installments, onboarding and invoices undone', $admin_username);
-            log_admin_activity($pdo, $admin_username, 'student_reverted',
-                "Reverted {$user_id} ({$student['name']}) back to the pending list");
-
+            $revReason = trim((string)($_POST['revert_reason'] ?? ''));
+            pepp_safe_revert_approval_tx($pdo, $user_id, $revReason, [
+                'is_super_admin' => true,
+                'admin_id'       => $_SESSION['admin_id'] ?? null,
+                'admin_username' => $admin_username,
+            ]);
             header('Location: student-approval.php?reverted=' . urlencode($student['name']));
             exit();
-        } catch (Exception $e) {
+        } catch (InvalidArgumentException $e) {
+            $error = $e->getMessage();
+        } catch (RuntimeException $e) {
+            $error = $e->getMessage();
+        } catch (Throwable $e) {
             if ($pdo->inTransaction()) $pdo->rollBack();
             error_log('Revert to pending: ' . $e->getMessage());
             $error = 'Error reverting the student to pending.';
@@ -336,279 +289,103 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'updat
     }
 }
 
-/* ── POST: edit_installments ── */
+/* ── POST: edit_installment_due_dates (OD-CF-5 — due-date-only, zero monetary changes) ── */
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'edit_installment_due_dates') {
+    if (!csrf_verify()) {
+        $error = 'Security token mismatch. Please retry.';
+    } elseif (is_credential_restricted('financials') || !can_admin_edit()) {
+        $error = 'Access Denied: You do not have permission to edit installment due dates.';
+    } else {
+        try {
+            $dueMap = [];
+            foreach ($_POST as $k => $v) {
+                if (preg_match('/^due_only_(\d+)$/', (string)$k, $m)) {
+                    $dueMap[(int)$m[1]] = trim((string)$v);
+                }
+            }
+            $res = pepp_edit_installment_due_dates_tx(
+                $pdo,
+                $user_id,
+                $dueMap,
+                trim((string)($_POST['due_date_reason'] ?? '')),
+                ['admin_id' => $_SESSION['admin_id'] ?? null, 'admin_username' => $admin_username]
+            );
+            $message = empty($res['changes'])
+                ? 'No due dates were changed (all installment amounts preserved unchanged).'
+                : 'Installment due date(s) updated with zero monetary changes: ' . implode('; ', $res['changes']);
+            $student = load_student($pdo, $user_id);
+        } catch (InvalidArgumentException $e) {
+            $error = $e->getMessage();
+        } catch (RuntimeException $e) {
+            $error = $e->getMessage();
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            error_log('Edit due dates: ' . $e->getMessage());
+            $error = 'Error saving installment due dates.';
+        }
+    }
+}
+
+/* ── POST: edit_installments (OD-CF-9 — atomic discount + unpaid schedule anchored to locked snapshot) ── */
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'edit_installments') {
     if (!csrf_verify()) {
         $error = 'Security token mismatch. Please retry.';
-    } elseif (is_credential_restricted('financials')) {
+    } elseif (is_credential_restricted('financials') || !can_admin_edit()) {
         $error = 'Access Denied: You do not have permission to modify financial details.';
     } else {
         try {
-            $lock_sql = ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') ? ' FOR UPDATE' : '';
-
-            $pdo->beginTransaction();
-
-            // 1. SELECT student FOR UPDATE
-            $stmt_student = $pdo->prepare("SELECT * FROM users WHERE user_id = ?" . $lock_sql);
-            $stmt_student->execute([$user_id]);
-            $student_locked = $stmt_student->fetch(PDO::FETCH_ASSOC);
-            if (!$student_locked) {
-                throw new Exception("Student not found.");
-            }
-
-            // 2. SELECT all instalment_details FOR UPDATE
-            $stmt_insts = $pdo->prepare("SELECT * FROM instalment_details WHERE user_id = ? ORDER BY instalment_number ASC" . $lock_sql);
-            $stmt_insts->execute([$user_id]);
-            $existing_rows = $stmt_insts->fetchAll(PDO::FETCH_ASSOC);
-
-            // 3. Detect in-flight payment submission
-            foreach ($existing_rows as $row) {
-                if ($row['status'] === 'pending' && !empty($row['paid_date'])) {
-                    $inst_num = (int)$row['instalment_number'];
-                    $pdo->rollBack();
-                    $error = "Installment schedule cannot be edited while a payment is awaiting review for installment #{$inst_num}. Please approve or reject the submitted payment first.";
-                    $student = load_student($pdo, $user_id);
-                    break;
-                }
-            }
-
-            if (empty($error)) {
-                // 4. Validate payment plan against whitelist
-                $allowed_plans = ['One Time', '2 Installments', '3 Installments', '4 Installments', '5 Installments'];
-                $new_plan = trim($_POST['payment_plan'] ?? 'One Time');
-                if (!in_array($new_plan, $allowed_plans, true)) {
-                    throw new Exception("Invalid payment plan selected.");
-                }
-                $new_count = ($new_plan === 'One Time') ? 1 : (int)explode(' ', $new_plan)[0];
-
-                // 5. Fee & Discount validation
-                $new_discount = max(0.0, round(floatval($_POST['discount_amount'] ?? 0), 2));
-                $course_fee = (float)($student['course_fee'] ?? 0);
-                if ($new_discount > $course_fee) {
-                    throw new Exception("Discount amount (₹" . number_format($new_discount, 2) . ") cannot exceed course base fee (₹" . number_format($course_fee, 2) . ").");
-                }
-                $new_total_fee = max(0.0, round($course_fee - $new_discount, 2));
-                $reg_paid = (float)$student_locked['paid_amount'];
-
-                // 6. Index existing installments and calculate approved collections
-                $existing_by_num = [];
-                $paid_count = 1; // Installment #1 is registration
-                $approved_collected = 0.0;
-                $duplicates_pruned_audit = [];
-
-                // Group existing rows by instalment_number to handle any pre-existing duplicates deterministically
-                $grouped_existing = [];
-                foreach ($existing_rows as $inst) {
-                    $num = (int)$inst['instalment_number'];
-                    $grouped_existing[$num][] = $inst;
-                }
-
-                foreach ($grouped_existing as $num => $instGroup) {
-                    if (count($instGroup) === 1) {
-                        $inst = $instGroup[0];
-                        $existing_by_num[$num] = $inst;
-                        if (in_array($inst['status'], ['approved', 'paid'], true)) {
-                            $paid_count++;
-                            $approved_collected += (float)($inst['paid_amount'] ?: $inst['amount']);
-                        }
-                    } else {
-                        // Multiple rows exist for the same instalment_number
-                        $appr = [];
-                        $inflight = [];
-                        $emptyPend = [];
-                        foreach ($instGroup as $r) {
-                            if (in_array($r['status'], ['approved', 'paid'], true)) {
-                                $appr[] = $r;
-                            } elseif ($r['status'] === 'pending' && !empty($r['paid_date'])) {
-                                $inflight[] = $r;
-                            } else {
-                                $emptyPend[] = $r;
-                            }
-                        }
-
-                        // Group D: Conflicting financial evidence - MUST NOT auto-reconcile
-                        if (count($appr) > 1 || (count($appr) >= 1 && count($inflight) >= 1)) {
-                            throw new Exception("Multiple conflicting financial payment records found for installment #$num. Schedule cannot be modified automatically; manual review required.");
-                        }
-
-                        if (count($appr) === 1) {
-                            // Group A: 1 approved row + redundant empty pending rows
-                            $canonical = $appr[0];
-                            $existing_by_num[$num] = $canonical;
-                            $paid_count++;
-                            $approved_collected += (float)($canonical['paid_amount'] ?: $canonical['amount']);
-                            foreach ($emptyPend as $redundant) {
-                                $delStmt = $pdo->prepare("DELETE FROM instalment_details WHERE id = ?");
-                                $delStmt->execute([$redundant['id']]);
-                                $duplicates_pruned_audit[] = "Pruned redundant empty pending row ID {$redundant['id']} for #$num";
-                            }
-                        } elseif (count($emptyPend) === count($instGroup)) {
-                            // Group C: Multiple empty pending rows. Deterministic rule: non-empty remarks first, then lowest ID
-                            usort($emptyPend, function($a, $b) {
-                                $aRem = !empty(trim($a['admin_remarks'] ?? ''));
-                                $bRem = !empty(trim($b['admin_remarks'] ?? ''));
-                                if ($aRem !== $bRem) return $bRem <=> $aRem;
-                                return (int)$a['id'] <=> (int)$b['id'];
-                            });
-                            $canonical = $emptyPend[0];
-                            $existing_by_num[$num] = $canonical;
-                            $redundantRows = array_slice($emptyPend, 1);
-                            foreach ($redundantRows as $redundant) {
-                                $delStmt = $pdo->prepare("DELETE FROM instalment_details WHERE id = ?");
-                                $delStmt->execute([$redundant['id']]);
-                                $duplicates_pruned_audit[] = "Pruned redundant duplicate pending row ID {$redundant['id']} for #$num";
-                            }
-                        } else {
-                            throw new Exception("Conflicting duplicate records found for installment #$num. Manual review required.");
-                        }
-                    }
-                }
-
-                if ($new_count < $paid_count) {
-                    throw new Exception("New plan term cannot be less than currently paid/approved installments count ($paid_count).");
-                }
-
-                $total_collected = $reg_paid + $approved_collected;
-                $outstanding_balance = max(0.0, round($new_total_fee - $total_collected, 2));
-
-                if ($new_plan === 'One Time' && $outstanding_balance > 0) {
-                    throw new Exception("Outstanding balance of ₹" . number_format($outstanding_balance, 2) . " remains. You must select an installment plan to schedule remaining payments.");
-                }
-
-                // 7. Validate submitted schedule inputs
-                $scheduled_pending_sum = 0.0;
-                $schedule_to_apply = [];
-                $prev_due_date = null;
-
-                for ($i = 2; $i <= $new_count; $i++) {
-                    $existing = $existing_by_num[$i] ?? null;
-                    $is_paid = $existing && in_array($existing['status'], ['approved', 'paid'], true);
-
-                    if ($is_paid) {
-                        // Preserve existing paid installment row untouched
-                        $schedule_to_apply[$i] = [
-                            'type' => 'preserve_paid',
-                            'existing_id' => $existing['id'],
-                            'amount' => (float)$existing['amount'],
-                            'due_date' => $existing['due_date']
-                        ];
-                        $prev_due_date = $existing['due_date'];
-                    } else {
-                        $amt_raw = trim($_POST["inst_{$i}_amount"] ?? '');
-                        if (!is_numeric($amt_raw) || !is_finite((float)$amt_raw)) {
-                            throw new Exception("Installment #$i amount must be a valid number.");
-                        }
-                        $amt = round((float)$amt_raw, 2);
-                        if ($amt < 1.0) {
-                            throw new Exception("Installment #$i amount must be at least ₹1.");
-                        }
-
-                        $due = trim($_POST["inst_{$i}_due_date"] ?? '');
-                        if (empty($due) || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $due) || !checkdate((int)substr($due, 5, 2), (int)substr($due, 8, 2), (int)substr($due, 0, 4))) {
-                            throw new Exception("A valid due date (YYYY-MM-DD) is required for installment #$i.");
-                        }
-
-                        if ($prev_due_date !== null && $due < $prev_due_date) {
-                            throw new Exception("Due date for installment #$i ($due) cannot be earlier than installment #" . ($i - 1) . " ($prev_due_date).");
-                        }
-                        $prev_due_date = $due;
-
-                        $scheduled_pending_sum += $amt;
-                        $schedule_to_apply[$i] = [
-                            'type' => $existing ? 'update_pending' : 'insert_new',
-                            'existing_id' => $existing['id'] ?? null,
-                            'amount' => $amt,
-                            'due_date' => $due
-                        ];
-                    }
-                }
-
-                // 8. Financial invariant check: pending schedule must equal outstanding balance when scheduling installments
-                if (round($scheduled_pending_sum, 2) > round($outstanding_balance, 2)) {
-                    throw new Exception("Total scheduled pending installments (₹" . number_format($scheduled_pending_sum, 2) . ") cannot exceed the remaining outstanding balance (₹" . number_format($outstanding_balance, 2) . ").");
-                }
-                if ($new_count > 1 && $outstanding_balance > 0 && round($scheduled_pending_sum, 2) !== round($outstanding_balance, 2)) {
-                    throw new Exception("Total scheduled pending installments (₹" . number_format($scheduled_pending_sum, 2) . ") must exactly equal the remaining outstanding balance (₹" . number_format($outstanding_balance, 2) . ").");
-                }
-
-                // 9. Update users table columns
-                $stmt_u = $pdo->prepare("UPDATE users SET discount_amount = ?, total_fee = ?, payment_plan = ?, updated_at = NOW() WHERE user_id = ?");
-                $stmt_u->execute([$new_discount, $new_total_fee, $new_plan, $user_id]);
-
-                // 10. Reconcile removed future installments (where installment_number > new_count)
-                foreach ($existing_rows as $r) {
-                    $n = (int)$r['instalment_number'];
-                    if ($n > $new_count) {
-                        if (in_array($r['status'], ['approved', 'paid'], true) || !empty($r['paid_date'])) {
-                            throw new Exception("Cannot reduce plan term: Installment #$n has financial payment history.");
-                        }
-                        $delStmt = $pdo->prepare("DELETE FROM instalment_details WHERE id = ?");
-                        $delStmt->execute([$r['id']]);
-                    }
-                }
-
-                // 11. Reconcile scheduled installments (in-place updates or new inserts only; paid rows untouched)
-                foreach ($schedule_to_apply as $i => $data) {
-                    if ($data['type'] === 'update_pending') {
-                        $stmt_upd = $pdo->prepare("UPDATE instalment_details SET amount = ?, due_date = ?, updated_at = NOW() WHERE id = ?");
-                        $stmt_upd->execute([$data['amount'], $data['due_date'], $data['existing_id']]);
-                    } elseif ($data['type'] === 'insert_new') {
-                        $stmt_ins = $pdo->prepare("INSERT INTO instalment_details (user_id, instalment_number, amount, due_date, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', NOW(), NOW())");
-                        $stmt_ins->execute([$user_id, $i, $data['amount'], $data['due_date']]);
-                    }
-                    // 'preserve_paid' leaves existing row completely untouched
-                }
-
-                // 12. Pre-Commit Invariant Integrity Checks
-                $chk_dup = $pdo->prepare("SELECT COUNT(*), COUNT(DISTINCT instalment_number) FROM instalment_details WHERE user_id = ?");
-                $chk_dup->execute([$user_id]);
-                [$tot_insts, $dist_insts] = $chk_dup->fetch(PDO::FETCH_NUM);
-                if ($tot_insts !== $dist_insts) {
-                    throw new Exception("Integrity violation: Duplicate installment numbers detected after schedule update.");
-                }
-
-                $chk_paid = $pdo->prepare("SELECT COALESCE(SUM(COALESCE(paid_amount, amount)), 0) FROM instalment_details WHERE user_id = ? AND status IN ('approved', 'paid')");
-                $chk_paid->execute([$user_id]);
-                $post_approved_sum = (float)$chk_paid->fetchColumn();
-                if (round($post_approved_sum, 2) !== round($approved_collected, 2)) {
-                    throw new Exception("Integrity violation: Historical approved installment revenue was altered.");
-                }
-
-                // 13. Audit Logging
-                $changes = [];
-                if ($student_locked['payment_plan'] !== $new_plan) {
-                    $changes[] = "Plan: {$student_locked['payment_plan']} → $new_plan";
-                }
-                if ((float)$student_locked['discount_amount'] !== (float)$new_discount) {
-                    $changes[] = "Discount: ₹" . number_format($student_locked['discount_amount']) . " → ₹" . number_format($new_discount);
-                }
-                foreach ($schedule_to_apply as $num => $info) {
-                    if ($info['type'] === 'update_pending') {
-                        $orig = $existing_by_num[$num];
-                        if ((float)$orig['amount'] !== (float)$info['amount'] || $orig['due_date'] !== $info['due_date']) {
-                            $changes[] = "#$num (₹{$orig['amount']}, due {$orig['due_date']} → ₹{$info['amount']}, due {$info['due_date']})";
-                        }
-                    } elseif ($info['type'] === 'insert_new') {
-                        $changes[] = "#$num added (₹{$info['amount']}, due {$info['due_date']})";
-                    }
-                }
-                if (!empty($duplicates_pruned_audit)) {
-                    $changes = array_merge($changes, $duplicates_pruned_audit);
-                }
-                $change_str = empty($changes) ? 'Schedule verified without alterations' : implode('; ', $changes);
-
-                track_record($pdo, $user_id, 'installments_edited', "Installment schedule edited: $change_str. Net fee: ₹$new_total_fee", $admin_username);
-                log_admin_activity($pdo, $admin_username, 'installments_edited', "Edited installment schedule for student $user_id: $change_str");
-
-                $pdo->commit();
-
-                $message = 'Installment configuration updated successfully.';
-                $student = load_student($pdo, $user_id);
-            }
-        } catch (Exception $e) {
+            $res = pepp_adjust_discount_and_schedule_tx($pdo, $user_id, $_POST, [
+                'is_super_admin' => is_super_admin(),
+                'admin_id'       => $_SESSION['admin_id'] ?? null,
+                'admin_username' => $admin_username,
+            ]);
+            $message = 'Discount and installment schedule updated atomically (locked base fee preserved). Revised net payable: ₹' . number_format((float)$res['new_total_fee'], 2);
+            $student = load_student($pdo, $user_id);
+        } catch (InvalidArgumentException $e) {
+            $error = $e->getMessage();
+        } catch (RuntimeException $e) {
+            $error = $e->getMessage();
+        } catch (Throwable $e) {
             if ($pdo->inTransaction()) $pdo->rollBack();
             error_log('Edit installments: ' . $e->getMessage());
-            $error = 'Error saving installments: ' . $e->getMessage();
+            $error = 'Error saving installments.';
+        }
+    }
+}
+
+/* ── POST: revise_student_fee (OD-CF-7 / OD-CF-3 / OD-CF-4 — Super Admin ONLY base fee override / reconciliation) ── */
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'revise_student_fee') {
+    if (!csrf_verify()) {
+        $error = 'Security token mismatch. Please retry.';
+    } elseif (!is_super_admin()) {
+        $error = 'Access Denied: Only the Super Admin may revise or reconcile a student\'s agreed base course fee.';
+    } else {
+        try {
+            $res = pepp_revise_student_base_fee_tx($pdo, $user_id, [
+                'mode'                       => $_POST['revision_mode'] ?? 'override',
+                'proposed_gross_fee'         => $_POST['proposed_gross_fee'] ?? null,
+                'revised_discount'           => $_POST['revised_discount'] ?? '',
+                'revision_reason'            => $_POST['revision_reason'] ?? '',
+                'evidence_ref'               => $_POST['evidence_ref'] ?? '',
+                'confirm_fee_revision'       => isset($_POST['confirm_fee_revision']) && $_POST['confirm_fee_revision'] === '1',
+                'preserve_existing_total_fee'=> isset($_POST['preserve_existing_total_fee']) && $_POST['preserve_existing_total_fee'] === '1',
+                'auto_redistribute_pending'  => isset($_POST['auto_redistribute_pending']) && $_POST['auto_redistribute_pending'] === '1',
+                'confirm_overpayment_ack'    => isset($_POST['confirm_overpayment_ack']) && $_POST['confirm_overpayment_ack'] === '1',
+            ], [
+                'is_super_admin' => true,
+                'admin_id'       => $_SESSION['admin_id'] ?? null,
+                'admin_username' => $admin_username,
+            ]);
+            $message = 'Student locked base fee updated to ₹' . number_format((float)$res['new_gross_fee'], 2) . ' and recorded in the immutable audit log.';
+            $student = load_student($pdo, $user_id);
+        } catch (InvalidArgumentException $e) {
+            $error = $e->getMessage();
+        } catch (RuntimeException $e) {
+            $error = $e->getMessage();
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            error_log('Revise student fee: ' . $e->getMessage());
+            $error = 'Error revising student base fee.';
         }
     }
 }
@@ -782,8 +559,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'delet
     }
 }
 
-/* ── POST: edit core details (whitelist, CSRF, audit) ──────────── */
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array(($_POST['action'] ?? ''), ['delete_student', 'revert_to_pending', 'edit_installments', 'update_onboarding', 'add_remark', 'edit_remark', 'delete_remark', 'migrate_course'], true)) {
+/* ── POST: edit core details (whitelist, CSRF, audit — OD-CF-9: discount/payment_plan removed from ordinary edit!) ── */
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array(($_POST['action'] ?? ''), ['delete_student', 'revert_to_pending', 'edit_installments', 'edit_installment_due_dates', 'revise_student_fee', 'update_attachments', 'update_status', 'update_onboarding', 'add_remark', 'edit_remark', 'delete_remark', 'migrate_course'], true)) {
     if (!csrf_verify()) {
         $error = 'Security token mismatch. Please retry.';
     } else {
@@ -792,12 +569,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array(($_POST['action'] ?? ''),
                 'name', 'email', 'whatsapp_country_code', 'whatsapp_number', 'mobile_number',
                 'emergency_contact', 'postal_address', 'postal_pincode', 'state', 'district',
                 'place_post_office', 'college_school', 'course', 'university_board',
-                'instagram_id', 'payment_plan', 'peppkit_eligible', 'discount_amount', 'discount_remark'
+                'instagram_id', 'peppkit_eligible', 'discount_remark'
             ];
             $set = []; $vals = []; $changed = [];
             foreach ($editable as $f) {
                 if (!isset($_POST[$f])) continue;
-                if (is_credential_restricted('financials') && $f === 'discount_amount') continue;
                 $v = trim((string)$_POST[$f]);
                 if (!is_super_admin() && ($admin_credential_visibility === 'hide' || $admin_credential_visibility === 'mask')) {
                     if (in_array($f, ['email', 'whatsapp_number', 'mobile_number', 'postal_address'], true)) {
@@ -822,16 +598,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !in_array(($_POST['action'] ?? ''),
                     } catch (Exception $syncEx) {
                         error_log("Queue number sync error: " . $syncEx->getMessage());
                     }
-                }
-
-                // If discount_amount was changed, recalculate and update total_fee, and sync coupon_redemptions.discount_applied
-                if (in_array('discount_amount', $changed, true)) {
-                    $new_discount = max(0, floatval($_POST['discount_amount'] ?? 0));
-                    $course_fee = (float)($student['course_fee'] ?? 0);
-                    $new_total_fee = max(0, $course_fee - $new_discount);
-
-                    $pdo->prepare("UPDATE users SET total_fee = ? WHERE user_id = ?")->execute([$new_total_fee, $user_id]);
-                    $pdo->prepare("UPDATE coupon_redemptions SET discount_applied = ? WHERE user_id = ?")->execute([$new_discount, $user_id]);
                 }
 
                 if ($changed) {
@@ -865,12 +631,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'migra
 
             $pdo->beginTransaction();
 
-            $lock_sql = ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite') ? "" : " FOR UPDATE";
+            $lock_sql = pepp_fee_for_update($pdo);
+            $hasSnapSchema = pepp_fee_column_exists($pdo, 'users', 'course_fee_snapshot');
 
-            // Lock and reload student details to prevent concurrent double-submissions
-            $stmt = $pdo->prepare("SELECT u.*, pc.total_fee AS course_fee, pc.id AS course_id FROM users u LEFT JOIN pepp_courses pc ON pc.course_name = u.pepp_course WHERE u.user_id = ?" . $lock_sql);
+            // Lock student row directly without unscoped course_name JOIN
+            $stmt = $pdo->prepare("SELECT * FROM users WHERE user_id = ? LIMIT 1" . $lock_sql);
             $stmt->execute([$user_id]);
-            $student_locked = $stmt->fetch();
+            $student_locked = $stmt->fetch(PDO::FETCH_ASSOC);
             if (!$student_locked) {
                 throw new Exception("Student not found.");
             }
@@ -878,33 +645,54 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'migra
                 throw new Exception("Student is not approved.");
             }
 
+            if ($hasSnapSchema && ($student_locked['course_fee_snapshot'] === null || $student_locked['course_fee_snapshot'] === '' || (int)($student_locked['fee_review_required'] ?? 0) === 1)) {
+                throw new Exception("This student's historical course fee snapshot is unresolved or flagged for review. A Super Admin must reconcile and lock the historical fee before migrating courses.");
+            }
+
+            $oldCourseRow = pepp_resolve_course(
+                $pdo,
+                !empty($student_locked['course_id']) ? (int)$student_locked['course_id'] : null,
+                (string)($student_locked['pepp_course'] ?? ''),
+                (string)($student_locked['pepp_academic_year'] ?? '')
+            );
+            $oldCourseId = !empty($student_locked['course_id'])
+                ? (int)$student_locked['course_id']
+                : ($oldCourseRow ? (int)$oldCourseRow['id'] : null);
+
             // Load target course details
-            $stmt_tc = $pdo->prepare("SELECT * FROM pepp_courses WHERE id = ?" . $lock_sql);
+            $stmt_tc = $pdo->prepare("SELECT * FROM pepp_courses WHERE id = ? LIMIT 1" . $lock_sql);
             $stmt_tc->execute([$target_course_id]);
-            $target_course = $stmt_tc->fetch();
+            $target_course = $stmt_tc->fetch(PDO::FETCH_ASSOC);
             if (!$target_course || $target_course['status'] !== 'active') {
                 throw new Exception("Target course not found or inactive.");
             }
-            if ($target_course['academic_year'] !== $student_locked['pepp_academic_year']) {
+            if ($target_course['academic_year'] !== $student_locked['pepp_academic_year'] && $target_course['academic_year'] !== 'All years') {
                 throw new Exception("Target course is not in the same academic year (" . $student_locked['pepp_academic_year'] . ").");
             }
-            if ($target_course['course_name'] === $student_locked['pepp_course']) {
+            if ((int)$target_course['id'] === $oldCourseId || $target_course['course_name'] === $student_locked['pepp_course']) {
                 throw new Exception("Target course must be different from current course.");
             }
 
-            $current_course_fee = (float)($student_locked['course_fee'] ?? 0);
-            $target_course_fee = (float)$target_course['total_fee'];
-            if ($target_course_fee < $current_course_fee) {
-                throw new Exception("Accidental downgrade blocked. Target course fee (₹" . number_format($target_course_fee) . ") is lower than current course fee (₹" . number_format($current_course_fee) . ").");
+            // Anchor strictly to the student's LOCKED course_fee_snapshot (prevents false downgrade blocks after catalogue price increases!)
+            $current_course_fee_paise = $hasSnapSchema
+                ? pepp_rupees_to_paise($student_locked['course_fee_snapshot'])
+                : ($oldCourseRow ? pepp_rupees_to_paise($oldCourseRow['total_fee']) : 0);
+            $target_course_fee_paise = pepp_rupees_to_paise($target_course['total_fee']);
+            $current_course_fee = pepp_paise_to_rupees($current_course_fee_paise);
+            $target_course_fee  = pepp_paise_to_rupees($target_course_fee_paise);
+
+            if ($target_course_fee_paise < $current_course_fee_paise) {
+                throw new Exception("Accidental downgrade blocked. Target course fee (" . pepp_format_paise_inr($target_course_fee_paise, true) . ") is lower than the student's locked enrolled course fee (" . pepp_format_paise_inr($current_course_fee_paise, true) . ").");
             }
 
-            // Financial Ledger Calculations
-            $reg_paid = (float)$student_locked['paid_amount'];
+            // Financial Ledger Calculations in exact integer paise
+            $reg_paid_paise = pepp_rupees_to_paise($student_locked['paid_amount'] ?? 0);
+            $reg_paid = pepp_paise_to_rupees($reg_paid_paise);
 
             // Fetch all installments
             $stmt_insts = $pdo->prepare("SELECT * FROM instalment_details WHERE user_id = ? ORDER BY instalment_number ASC" . $lock_sql);
             $stmt_insts->execute([$user_id]);
-            $current_installments = $stmt_insts->fetchAll();
+            $current_installments = $stmt_insts->fetchAll(PDO::FETCH_ASSOC);
 
             // Detect in-flight payment submissions awaiting review
             foreach ($current_installments as $inst) {
@@ -914,31 +702,39 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'migra
                 }
             }
 
-            $inst_paid = 0.0;
+            $inst_paid_paise = 0;
             $paid_count = 1; // Registration payment is installment #1
             $already_paid_data = [];
             foreach ($current_installments as $inst) {
                 if (in_array($inst['status'], ['approved', 'paid'], true)) {
-                    $inst_paid += (float)($inst['paid_amount'] ?: $inst['amount']);
+                    $eff = ($inst['paid_amount'] !== null && $inst['paid_amount'] !== '') ? $inst['paid_amount'] : $inst['amount'];
+                    $inst_paid_paise += pepp_rupees_to_paise($eff);
                     $paid_count++;
                     $already_paid_data[$inst['instalment_number']] = $inst;
                 }
             }
-            $total_collected = $reg_paid + $inst_paid;
-            $new_outstanding = max(0.0, $target_course_fee - $total_collected);
-            $upgrade_amount = max(0.0, $target_course_fee - $current_course_fee);
+            $inst_paid = pepp_paise_to_rupees($inst_paid_paise);
+            $total_collected_paise = $reg_paid_paise + $inst_paid_paise;
+            $total_collected = pepp_paise_to_rupees($total_collected_paise);
+            $new_outstanding_paise = max(0, $target_course_fee_paise - $total_collected_paise);
+            $upgrade_amount_paise  = max(0, $target_course_fee_paise - $current_course_fee_paise);
+            $new_outstanding = pepp_paise_to_rupees($new_outstanding_paise);
+            $upgrade_amount  = pepp_paise_to_rupees($upgrade_amount_paise);
 
             $immediate_payment = isset($_POST['upgrade_paid_immediately']);
+            $immediate_amount_paise = 0;
             $immediate_amount = 0.0;
             if ($immediate_payment) {
-                $immediate_amount = max(0.0, floatval($_POST['immediate_amount'] ?? 0));
-                if ($immediate_amount <= 0) {
+                $immediate_amount_paise = pepp_parse_non_negative_paise($_POST['immediate_amount'] ?? 0, 'Immediate payment amount');
+                if ($immediate_amount_paise <= 0) {
                     throw new Exception("Immediate payment amount must be greater than zero.");
                 }
-                if ($immediate_amount > $new_outstanding) {
-                    throw new Exception("Immediate payment (₹" . number_format($immediate_amount) . ") cannot exceed the new outstanding balance (₹" . number_format($new_outstanding) . ").");
+                if ($immediate_amount_paise > $new_outstanding_paise) {
+                    throw new Exception("Immediate payment (" . pepp_format_paise_inr($immediate_amount_paise, true) . ") cannot exceed the new outstanding balance (" . pepp_format_paise_inr($new_outstanding_paise, true) . ").");
                 }
-                $new_outstanding = max(0.0, $new_outstanding - $immediate_amount);
+                $new_outstanding_paise = max(0, $new_outstanding_paise - $immediate_amount_paise);
+                $immediate_amount = pepp_paise_to_rupees($immediate_amount_paise);
+                $new_outstanding  = pepp_paise_to_rupees($new_outstanding_paise);
             }
 
             // Verify new plan counts
@@ -1065,23 +861,69 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'migra
                 }
             }
 
-            // 3. Update student record
-            $stmt_upd = $pdo->prepare("
-                UPDATE users SET
-                    pepp_course = ?,
-                    total_fee = ?,
-                    discount_amount = 0,
-                    discount_remark = 'Discount reset during course migration',
-                    payment_plan = ?,
-                    updated_at = ?
-                WHERE user_id = ?
-            ");
-            $stmt_upd->execute([
-                $target_course['course_name'],
-                $target_course_fee,
-                $new_plan,
-                $now_dt,
-                $user_id
+            // 3. Update student record & lock new course_id + course_fee_snapshot (course_migration)
+            $targetFeeDec = pepp_paise_to_decimal_str($target_course_fee_paise);
+            if ($hasSnapSchema) {
+                $stmt_upd = $pdo->prepare("
+                    UPDATE users SET
+                        pepp_course = ?,
+                        course_id = ?,
+                        course_fee_snapshot = ?,
+                        course_fee_locked_at = ?,
+                        course_fee_source = 'course_migration',
+                        fee_review_required = 0,
+                        fee_review_reason = NULL,
+                        total_fee = ?,
+                        discount_amount = 0.00,
+                        discount_remark = 'Discount reset during course migration',
+                        payment_plan = ?,
+                        updated_at = ?
+                    WHERE user_id = ?
+                ");
+                $stmt_upd->execute([
+                    $target_course['course_name'],
+                    (int)$target_course['id'],
+                    $targetFeeDec,
+                    $now_dt,
+                    $targetFeeDec,
+                    $new_plan,
+                    $now_dt,
+                    $user_id
+                ]);
+            } else {
+                $stmt_upd = $pdo->prepare("
+                    UPDATE users SET
+                        pepp_course = ?,
+                        total_fee = ?,
+                        discount_amount = 0.00,
+                        discount_remark = 'Discount reset during course migration',
+                        payment_plan = ?,
+                        updated_at = ?
+                    WHERE user_id = ?
+                ");
+                $stmt_upd->execute([
+                    $target_course['course_name'],
+                    $targetFeeDec,
+                    $new_plan,
+                    $now_dt,
+                    $user_id
+                ]);
+            }
+
+            pepp_insert_student_fee_revision($pdo, [
+                'user_id'                 => $user_id,
+                'revision_type'           => 'course_migration',
+                'old_course_id'           => $oldCourseId,
+                'new_course_id'           => (int)$target_course['id'],
+                'old_course_fee_snapshot' => $current_course_fee_paise,
+                'new_course_fee_snapshot' => $target_course_fee_paise,
+                'old_discount_amount'     => pepp_rupees_to_paise($student_locked['discount_amount'] ?? 0),
+                'new_discount_amount'     => 0,
+                'old_total_fee'           => pepp_rupees_to_paise($student_locked['total_fee'] ?? 0),
+                'new_total_fee'           => $target_course_fee_paise,
+                'reason'                  => $migration_reason,
+                'admin_id'                => $_SESSION['admin_id'] ?? null,
+                'admin_username'          => $admin_username,
             ]);
 
             // 4. Record course migration history
@@ -1109,11 +951,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'migra
                     (user_id, old_course, old_course_id, old_course_fee, new_course, new_course_id, new_course_fee, payment_plan, paid_amount_at_migration, outstanding_before, outstanding_after, upgrade_amount, migration_reason, migrated_by, migrated_at, revised_installment_schedule)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ");
-            $outstanding_before = max(0.0, $current_course_fee - $total_collected);
+            $outstanding_before = pepp_paise_to_rupees(max(0, $current_course_fee_paise - $total_collected_paise));
             $stmt_hist->execute([
                 $user_id,
                 $student_locked['pepp_course'],
-                $student_locked['course_id'],
+                $oldCourseId,
                 $current_course_fee,
                 $target_course['course_name'],
                 $target_course['id'],
@@ -1276,24 +1118,28 @@ try {
     error_log('Profile related: ' . $e->getMessage());
 }
 
-/* ── Payment summary ────────────────────────────────────────────── */
-$reg_paid = (float)$student['paid_amount'];
-$inst_paid = 0.0; $inst_due = 0.0;
-foreach ($installments as $i) {
-    if (in_array($i['status'], ['approved', 'paid'], true)) {
-        $inst_paid += (float)($i['paid_amount'] ?: $i['amount']);
-    } elseif ($i['status'] !== 'rejected') {
-        $inst_due += (float)$i['amount'];
-    }
+/* ── Authoritative Payment Summary (pepp_resolve_student_financials — supports ₹0.00 scholarships & locked snapshots) ── */
+$fin = pepp_resolve_student_financials($pdo, $student, $installments);
+$reg_paid        = $fin['reg_paid'];
+$inst_paid       = $fin['inst_paid'];
+$inst_due        = $fin['scheduled_pending_amount'];
+$total_collected = $fin['collected_amount'];
+$net_payable     = $fin['net_payable'] !== null ? $fin['net_payable'] : 0.0;
+$balance         = $fin['outstanding_balance'] !== null ? $fin['outstanding_balance'] : 0.0;
+$overpaid_amt    = $fin['overpaid_amount'];
+$locked_gross_fee = $fin['enrolled_gross_fee'];
+$catalogue_fee    = $fin['catalogue_course_fee'];
+$fee_unresolved   = $fin['fee_unresolved'] && pepp_fee_column_exists($pdo, 'users', 'course_fee_snapshot');
+
+// Load student fee revision history (if Migration #74 installed)
+$fee_revisions = [];
+if (pepp_fee_table_exists($pdo, 'student_fee_revisions')) {
+    try {
+        $stRev = $pdo->prepare("SELECT * FROM student_fee_revisions WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 30");
+        $stRev->execute([$user_id]);
+        $fee_revisions = $stRev->fetchAll(PDO::FETCH_ASSOC);
+    } catch (Throwable $e) {}
 }
-$total_collected = $reg_paid + $inst_paid;
-/* total_fee is ALREADY net of discount (set on approval / by the migration).
-   Subtracting the discount again here double-discounted the balance - fixed.
-   Fallback (total_fee not yet backfilled): course fee − discount. */
-$net_payable = (float)$student['total_fee'] > 0
-    ? (float)$student['total_fee']
-    : max(0, (float)($student['course_fee'] ?? 0) - (float)$student['discount_amount']);
-$balance = max(0, $net_payable - $total_collected);
 
 $st = $student['student_status'] ?: 'active';
 $stBadge = $st === 'active' ? 'green' : ($st === 'completed' ? 'blue' : (($st === 'suspended' || $st === 'dropout') ? 'red' : 'gray'));
@@ -1344,12 +1190,41 @@ include 'includes/admin_nav.php';
 <?php if ($message): ?><div class="alert alert-success"><i class="fas fa-circle-check"></i><span><?php echo e($message); ?></span></div><?php endif; ?>
 <?php if ($error):   ?><div class="alert alert-error"><i class="fas fa-triangle-exclamation"></i><span><?php echo e($error); ?></span></div><?php endif; ?>
 
+<?php if ($fee_unresolved): ?>
+<div class="alert alert-warn" style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+    <div style="display:flex; align-items:flex-start; gap:10px; flex:1; min-width:240px;">
+        <i class="fas fa-triangle-exclamation" style="margin-top:2px;"></i>
+        <span>
+            <strong>Historical Course Fee Review Required:</strong>
+            This student's locked gross course fee snapshot is unresolved or flagged for review. Discount adjustments and course migration are safely paused until a Super Admin confirms the agreed base fee.
+            <?php if (!empty($fin['fee_review_reason'])): ?><br><small><?php echo e($fin['fee_review_reason']); ?></small><?php endif; ?>
+        </span>
+    </div>
+    <?php if (is_super_admin()): ?>
+    <button type="button" class="btn btn-sm btn-primary" onclick="openReviseFeeModal('reconcile')"><i class="fas fa-scale-balanced"></i> Reconcile Historical Fee</button>
+    <?php endif; ?>
+</div>
+<?php endif; ?>
+
+<?php if ($overpaid_amt > 0 && !is_credential_restricted('financials')): ?>
+<div class="alert alert-info">
+    <i class="fas fa-circle-info"></i>
+    <span><strong>Account Credit / Overpayment Detected:</strong> Collected (<?php echo format_financial($total_collected, 2); ?>) exceeds net payable (<?php echo format_financial($net_payable, 2); ?>) by <strong><?php echo format_financial($overpaid_amt, 2); ?></strong>. Historical receipts remain preserved; review in <a href="fee-reconciliation.php">Fee Reconciliation</a>.</span>
+</div>
+<?php endif; ?>
+
 <!-- ── PAYMENT SUMMARY ── -->
 <div class="stats-grid">
     <div class="stat-card">
         <div class="stat-top"><span class="stat-label">Net Payable</span><span class="stat-icon violet"><i class="fas fa-tag"></i></span></div>
-        <div class="stat-value"><?php echo format_financial($net_payable, 0); ?></div>
-        <div class="stat-hint">After <?php echo format_financial($student['discount_amount'], 0); ?> discount</div>
+        <div class="stat-value"><?php echo $fin['net_payable'] !== null ? format_financial($net_payable, 0) : '<span class="badge amber">Review Req.</span>'; ?></div>
+        <div class="stat-hint">
+            Locked gross <?php echo $locked_gross_fee !== null ? format_financial($locked_gross_fee, 0) : '<em>Unresolved</em>'; ?>
+            · Discount <?php echo format_financial($student['discount_amount'], 0); ?>
+            <?php if (!empty($fin['historical_price_protected']) && !is_credential_restricted('financials')): ?>
+                <div style="margin-top:3px;"><span class="badge blue" style="font-size:.66rem;"><i class="fas fa-shield-halved"></i> Live catalogue: <?php echo format_financial($catalogue_fee, 0); ?></span></div>
+            <?php endif; ?>
+        </div>
     </div>
     <div class="stat-card">
         <div class="stat-top"><span class="stat-label">Collected</span><span class="stat-icon green"><i class="fas fa-indian-rupee-sign"></i></span></div>
@@ -1359,7 +1234,10 @@ include 'includes/admin_nav.php';
     <div class="stat-card">
         <div class="stat-top"><span class="stat-label">Balance</span><span class="stat-icon <?php echo $balance > 0 ? 'amber' : 'green'; ?>"><i class="fas fa-scale-balanced"></i></span></div>
         <div class="stat-value"><?php echo format_financial($balance, 0); ?></div>
-        <div class="stat-hint">Scheduled installments <?php echo format_financial($inst_due, 0); ?></div>
+        <div class="stat-hint">
+            Scheduled unpaid <?php echo format_financial($inst_due, 0); ?>
+            <?php if ($overpaid_amt > 0): ?> · <span class="badge blue" style="font-size:.66rem;">Credit <?php echo format_financial($overpaid_amt, 2); ?></span><?php endif; ?>
+        </div>
     </div>
     <div class="stat-card">
         <div class="stat-top"><span class="stat-label">Plan</span><span class="stat-icon blue"><i class="fas fa-calendar-days"></i></span></div>
@@ -1422,8 +1300,12 @@ include 'includes/admin_nav.php';
             <?php if (can_admin_export()): ?>
                 <a class="btn btn-sm btn-soft-green" href="?user_id=<?php echo urlencode($student['user_id']); ?>&export=excel"><i class="fas fa-file-excel"></i> Export to Excel</a>
             <?php endif; ?>
-            <?php if ($student['status'] === 'approved' && !is_credential_restricted('financials')): ?>
-                <button class="btn btn-sm btn-primary" onclick="openEditInstallmentsModal()"><i class="fas fa-edit"></i> Edit Installments</button>
+            <?php if ($student['status'] === 'approved' && !is_credential_restricted('financials') && can_admin_edit()): ?>
+                <button type="button" class="btn btn-sm btn-outline" onclick="openEditInstallmentsModal('due-dates')"><i class="fas fa-calendar-pen"></i> Edit Due Dates</button>
+                <button type="button" class="btn btn-sm btn-primary" onclick="openEditInstallmentsModal('discount')"><i class="fas fa-sliders"></i> Adjust Discount / Schedule</button>
+            <?php endif; ?>
+            <?php if (is_super_admin()): ?>
+                <button type="button" class="btn btn-sm btn-soft-amber" onclick="openReviseFeeModal('<?php echo $fee_unresolved ? 'reconcile' : 'override'; ?>')"><i class="fas fa-scale-balanced"></i> <?php echo $fee_unresolved ? 'Reconcile Fee' : 'Revise Base Fee'; ?></button>
             <?php endif; ?>
             <a class="btn btn-sm btn-outline" href="phpinstalmentpaymentupdate.php">All payments <i class="fas fa-arrow-right"></i></a>
         </div>
@@ -1486,22 +1368,24 @@ include 'includes/admin_nav.php';
                 <div class="field"><label>Current Course</label><input type="text" name="course" value="<?php echo e($student['course']); ?>"></div>
                 <div class="field"><label>University / Board</label><input type="text" name="university_board" value="<?php echo e($student['university_board']); ?>"></div>
                 <div class="field"><label>Instagram</label><input type="text" name="instagram_id" value="<?php echo e($student['instagram_id']); ?>"></div>
-                <div class="field"><label>Payment Plan</label>
-                    <select name="payment_plan">
-                        <?php foreach (['One Time','2 Installments','3 Installments','4 Installments','5 Installments'] as $pl): ?>
-                            <option value="<?php echo $pl; ?>" <?php echo $student['payment_plan'] === $pl ? 'selected' : ''; ?>><?php echo $pl; ?></option>
-                        <?php endforeach; ?>
-                    </select></div>
                 <div class="field"><label>PEPP Kit</label>
                     <select name="peppkit_eligible">
                         <option value="Not Eligible" <?php echo $student['peppkit_eligible'] !== 'Eligible' ? 'selected' : ''; ?>>Not Eligible</option>
                         <option value="Eligible" <?php echo $student['peppkit_eligible'] === 'Eligible' ? 'selected' : ''; ?>>Eligible</option>
                     </select></div>
-                <?php if (is_credential_restricted('financials')): ?>
-                    <div class="field"><label>Discount (₹)</label><input type="text" disabled value="***" style="background:#f1f5f9; cursor:not-allowed;"></div>
-                <?php else: ?>
-                    <div class="field"><label>Discount (₹)</label><input type="number" name="discount_amount" min="0" step="0.01" value="<?php echo e($student['discount_amount']); ?>"></div>
-                <?php endif; ?>
+                <div class="field">
+                    <label>Payment Plan (Managed via Schedule Workflow)</label>
+                    <input type="text" readonly value="<?php echo e($student['payment_plan'] ?: 'One Time'); ?>" style="opacity:.8; cursor:default;">
+                </div>
+                <div class="field">
+                    <label>Approved Discount (₹) <span class="badge gray" style="font-size:.64rem;">Atomic Workflow Only</span></label>
+                    <div style="display:flex; gap:8px; align-items:center;">
+                        <input type="text" readonly value="<?php echo is_credential_restricted('financials') ? '***' : e(number_format((float)$student['discount_amount'], 2)); ?>" style="opacity:.8; cursor:default; flex:1;">
+                        <?php if ($student['status'] === 'approved' && !is_credential_restricted('financials') && can_admin_edit()): ?>
+                            <button type="button" class="btn btn-sm btn-outline" onclick="openEditInstallmentsModal('discount')" title="Adjust discount and installment schedule atomically"><i class="fas fa-sliders"></i> Adjust</button>
+                        <?php endif; ?>
+                    </div>
+                </div>
                 <div class="field"><label>Discount Remark</label><input type="text" name="discount_remark" value="<?php echo e($student['discount_remark']); ?>"></div>
             </div>
             <div style="display:flex; justify-content:flex-end; margin-top:16px;">
@@ -1715,6 +1599,50 @@ include 'includes/admin_nav.php';
     </div>
 </div>
 
+<!-- ── STUDENT FEE REVISION HISTORY ── -->
+<div class="panel">
+    <div class="panel-head">
+        <span class="head-icon" style="background:var(--amber-soft);color:var(--amber-ink);"><i class="fas fa-scale-balanced"></i></span>
+        <h2>Fee Revision &amp; Audit History</h2>
+    </div>
+    <div class="panel-body flush table-wrap">
+        <?php if (empty($fee_revisions)): ?>
+            <div class="empty-state"><i class="fas fa-shield-halved"></i><p>No individual fee revisions recorded — enrolled fee remains untouched.</p></div>
+        <?php else: ?>
+        <table class="data-table">
+            <thead><tr><th>When</th><th>Type</th><th>Gross Snapshot</th><th>Discount</th><th>Net Payable</th><th>Authorized By &amp; Reason</th></tr></thead>
+            <tbody>
+            <?php foreach ($fee_revisions as $fr): ?>
+                <tr>
+                    <td class="cell-sub" style="white-space:nowrap;"><?php echo date('d M Y, h:i A', strtotime($fr['created_at'])); ?></td>
+                    <td><span class="badge violet"><?php echo e(ucwords(str_replace('_', ' ', (string)$fr['revision_type']))); ?></span></td>
+                    <td class="cell-sub" style="white-space:nowrap;">
+                        <?php echo $fr['old_course_fee_snapshot'] !== null ? format_financial($fr['old_course_fee_snapshot'], 2) : '<em>NULL</em>'; ?>
+                        &rarr;
+                        <strong><?php echo $fr['new_course_fee_snapshot'] !== null ? format_financial($fr['new_course_fee_snapshot'], 2) : '<em>NULL</em>'; ?></strong>
+                    </td>
+                    <td class="cell-sub" style="white-space:nowrap;">
+                        <?php echo $fr['old_discount_amount'] !== null ? format_financial($fr['old_discount_amount'], 2) : '-'; ?>
+                        &rarr;
+                        <?php echo $fr['new_discount_amount'] !== null ? format_financial($fr['new_discount_amount'], 2) : '-'; ?>
+                    </td>
+                    <td class="cell-sub" style="white-space:nowrap;">
+                        <?php echo $fr['old_total_fee'] !== null ? format_financial($fr['old_total_fee'], 2) : '-'; ?>
+                        &rarr;
+                        <strong><?php echo $fr['new_total_fee'] !== null ? format_financial($fr['new_total_fee'], 2) : '-'; ?></strong>
+                    </td>
+                    <td class="cell-sub">
+                        <strong><?php echo e($fr['authorized_by_username']); ?></strong>: <?php echo e($fr['reason']); ?>
+                        <?php if (!empty($fr['evidence_ref'])): ?><div style="font-size:.72rem;">Ref: <?php echo e($fr['evidence_ref']); ?></div><?php endif; ?>
+                    </td>
+                </tr>
+            <?php endforeach; ?>
+            </tbody>
+        </table>
+        <?php endif; ?>
+    </div>
+</div>
+
 <div class="panel">
     <div class="panel-head"><span class="head-icon" style="background:var(--card);color:var(--secondary);"><i class="fas fa-list-ul"></i></span><h2>Activity Log</h2></div>
     <div class="panel-body flush table-wrap">
@@ -1765,16 +1693,21 @@ include 'includes/admin_nav.php';
         <h2 style="color:var(--red-ink);">Danger Zone - Super Admin</h2>
     </div>
     <div class="panel-body" style="display:flex; gap:16px; align-items:center; flex-wrap:wrap;">
-        <?php if ($student['status'] === 'approved'): ?>
+        <?php if ($student['status'] === 'approved'):
+            $revertBlocked = ($fin['has_paid_installments'] || $fin['inflight_installment_num'] !== null);
+        ?>
         <div style="flex:1; min-width:240px;">
-            <div class="cell-main">Revert approval - move back to pending</div>
-            <div class="cell-sub">Undoes the approval, generated installments, onboarding records and invoices, and returns the student to the Approvals (pending) list. The original registration details and registration payment are kept so you can review and re-approve. This does not delete the student.</div>
+            <div class="cell-main">Revert approval - move back to pending (Safe Mode)</div>
+            <div class="cell-sub">
+                Returns the student to Approvals while <strong>preserving the locked course fee snapshot, registration payment, and all issued historical invoices</strong> (invoices are never deleted or auto-voided).
+                <?php if ($revertBlocked): ?>
+                    <br><strong style="color:var(--red-ink);">Blocked:</strong> This student has paid or submitted installment records. Use Course Migration, Discount Adjustment, or Revise Base Fee instead.
+                <?php endif; ?>
+            </div>
         </div>
-        <form method="POST" onsubmit="return confirm('Revert ' + <?php echo json_encode($student['name']); ?> + ' to the pending list?\n\nThis undoes the approval, installments, onboarding and invoices. The student and their registration details are kept.');">
-            <?php echo csrf_field(); ?>
-            <input type="hidden" name="action" value="revert_to_pending">
-            <button type="submit" class="btn btn-soft-amber"><i class="fas fa-rotate-left"></i> Revert to Pending</button>
-        </form>
+        <button type="button" class="btn btn-soft-amber" <?php echo $revertBlocked ? 'disabled title="Blocked while installment payments exist"' : 'onclick="openModal(\'revert-approval-modal\')"'; ?>>
+            <i class="fas fa-rotate-left"></i> Revert to Pending
+        </button>
         <div style="flex-basis:100%; height:0; border-top:1px dashed var(--border); margin:4px 0;"></div>
         <?php endif; ?>
         <div style="flex:1; min-width:240px;">
@@ -1790,53 +1723,262 @@ include 'includes/admin_nav.php';
 </div>
 <?php endif; ?>
 
-<!-- ── EDIT INSTALLMENTS MODAL ── -->
+<!-- ── DUAL-MODE INSTALLMENT & ATOMIC DISCOUNT MODAL (OD-CF-5 & OD-CF-9) ── -->
 <div class="modal-backdrop" id="edit-installments-modal">
-    <div class="modal" style="max-width:560px; width:90%;">
+    <div class="modal" style="max-width:680px; width:94%;">
         <div class="modal-head">
-            <h3><i class="fas fa-money-bill-wave" style="color:var(--accent);"></i> Edit Installment Schedule</h3>
-            <button class="modal-close" onclick="closeModal('edit-installments-modal')"><i class="fas fa-xmark"></i></button>
+            <h3><i class="fas fa-sliders" style="color:var(--accent);"></i> Financial Schedule &amp; Discount Controls</h3>
+            <button type="button" class="modal-close" onclick="closeModal('edit-installments-modal')"><i class="fas fa-xmark"></i></button>
         </div>
-        <form method="POST" id="edit-installments-form">
+        <div style="display:flex; gap:8px; padding:12px 20px 0; border-bottom:1px solid var(--border); background:var(--surface);">
+            <button type="button" class="btn btn-sm btn-primary" id="ei-tab-btn-discount" onclick="switchEITab('discount')" style="border-bottom-left-radius:0; border-bottom-right-radius:0;">
+                <i class="fas fa-sliders"></i> Adjust Discount &amp; Redistribute Schedule
+            </button>
+            <button type="button" class="btn btn-sm btn-outline" id="ei-tab-btn-due" onclick="switchEITab('due-dates')" style="border-bottom-left-radius:0; border-bottom-right-radius:0;">
+                <i class="fas fa-calendar-pen"></i> Edit Due Dates Only
+            </button>
+        </div>
+
+        <!-- TAB 1: ATOMIC DISCOUNT + SCHEDULE REDISTRIBUTION (OD-CF-9) -->
+        <form method="POST" id="edit-installments-form" onsubmit="return validateAtomicDiscountForm()">
             <?php echo csrf_field(); ?>
             <input type="hidden" name="action" value="edit_installments">
-            <div class="modal-body">
-                <div class="alert alert-info" style="margin-bottom:12px; font-size:0.82rem; line-height:1.4;">
-                    Course Base Fee: <strong>₹<?php echo number_format($student['course_fee'] ?? 0, 2); ?></strong><br>
-                    Registration Fee Paid: <strong>₹<?php echo number_format($student['paid_amount'] ?? 0, 2); ?></strong>
+            <input type="hidden" name="expected_total_fee" value="<?php echo e(number_format((float)$student['total_fee'], 2, '.', '')); ?>">
+            <input type="hidden" name="expected_discount" value="<?php echo e(number_format((float)$student['discount_amount'], 2, '.', '')); ?>">
+            <div class="modal-body" style="max-height:68vh; overflow-y:auto;">
+                <?php if ($fee_unresolved): ?>
+                <div class="alert alert-error" style="margin-bottom:12px;">
+                    <i class="fas fa-lock"></i>
+                    <span><strong>Historical Fee Unresolved:</strong> Discount and schedule redistribution are locked until a Super Admin reconciles the student's base course fee. You may still use the <strong>Edit Due Dates Only</strong> tab.</span>
+                </div>
+                <?php endif; ?>
+
+                <div class="fee-preview-grid" style="margin-bottom:14px;">
+                    <div class="fee-preview-cell">
+                        <span>Locked Gross Fee</span>
+                        <strong><?php echo $locked_gross_fee !== null ? format_financial($locked_gross_fee, 2) : 'Unresolved'; ?></strong>
+                    </div>
+                    <div class="fee-preview-cell">
+                        <span>Actual Collected</span>
+                        <strong><?php echo format_financial($total_collected, 2); ?></strong>
+                    </div>
+                    <div class="fee-preview-cell">
+                        <span>Revised Net Payable</span>
+                        <strong id="ei-preview-net">—</strong>
+                    </div>
+                    <div class="fee-preview-cell">
+                        <span>Revised Remaining</span>
+                        <strong id="ei-preview-rem">—</strong>
+                    </div>
+                </div>
+
+                <div id="ei-overpayment-warning" class="alert alert-warn" style="display:none; margin-bottom:12px;">
+                    <i class="fas fa-triangle-exclamation"></i>
+                    <div>
+                        <div id="ei-overpayment-text"></div>
+                        <?php if (is_super_admin()): ?>
+                        <label style="display:flex; align-items:flex-start; gap:8px; margin-top:8px; font-weight:700; cursor:pointer;">
+                            <input type="checkbox" name="confirm_overpayment_reconciliation" id="ei-overpay-cb" value="1" style="margin-top:2px; width:16px; height:16px;">
+                            <span>Super Admin Overpayment Reconciliation: acknowledge excess credit (no silent refund or negative balance will be created).</span>
+                        </label>
+                        <?php endif; ?>
+                    </div>
                 </div>
 
                 <div class="form-grid">
                     <div class="field">
-                        <label>Discount Amount (₹)</label>
+                        <label>Proposed Approved Discount (₹)</label>
                         <input type="number" name="discount_amount" id="ei-discount" min="0" step="0.01" value="<?php echo e($student['discount_amount']); ?>" oninput="recalcEI()">
                     </div>
                     <div class="field">
-                        <label>Net Payable Amount (₹)</label>
-                        <input type="text" id="ei-net-payable" readonly style="background:var(--gray-100); font-weight:700;">
+                        <label>Discount Remark</label>
+                        <input type="text" name="discount_remark" id="ei-discount-remark" value="<?php echo e($student['discount_remark']); ?>" placeholder="Optional remark">
                     </div>
-                    <div class="field full">
+                    <div class="field">
                         <label>Payment Plan</label>
-                        <select name="payment_plan" id="ei-plan" onchange="generateEIFields()">
+                        <select name="payment_plan" id="ei-plan" onchange="generateEIFields(true)">
                             <?php foreach (['One Time','2 Installments','3 Installments','4 Installments','5 Installments'] as $pl): ?>
                                 <option value="<?php echo $pl; ?>"><?php echo $pl; ?></option>
                             <?php endforeach; ?>
                         </select>
                     </div>
+                    <div class="field">
+                        <label>Adjustment Reason <span class="req">*</span></label>
+                        <input type="text" name="adjustment_reason" id="ei-reason" required minlength="3" placeholder="e.g. Approved merit discount / installment reschedule">
+                    </div>
                 </div>
 
-                <div style="margin-top:15px; border-top:1px dashed var(--border); padding-top:12px;">
-                    <div style="font-weight:700; font-size:0.85rem; margin-bottom:8px;">Installment Breakdown</div>
+                <div style="margin-top:14px; border-top:1px dashed var(--border); padding-top:12px;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; gap:8px; flex-wrap:wrap;">
+                        <div style="font-weight:700; font-size:0.85rem;">Unpaid Installment Redistribution (Paid rows locked)</div>
+                        <button type="button" class="btn btn-xs btn-outline" onclick="generateEIFields(true)"><i class="fas fa-wand-magic-sparkles"></i> Auto-Split Exact Balance</button>
+                    </div>
                     <div id="ei-fields-container"></div>
+                    <div id="ei-sum-status" style="margin-top:8px; font-size:.82rem; font-weight:700;"></div>
                 </div>
             </div>
             <div class="modal-foot">
                 <button type="button" class="btn btn-outline" onclick="closeModal('edit-installments-modal')">Cancel</button>
-                <button type="submit" class="btn btn-primary"><i class="fas fa-save"></i> Save Schedule</button>
+                <button type="submit" class="btn btn-primary" id="ei-submit-btn" <?php echo $fee_unresolved ? 'disabled' : ''; ?>><i class="fas fa-floppy-disk"></i> Save Atomic Adjustment</button>
+            </div>
+        </form>
+
+        <!-- TAB 2: DUE-DATE-ONLY EDIT (OD-CF-5 — works on legacy rounding & overpaid schedules!) -->
+        <form method="POST" id="edit-due-dates-form" style="display:none;">
+            <?php echo csrf_field(); ?>
+            <input type="hidden" name="action" value="edit_installment_due_dates">
+            <div class="modal-body" style="max-height:68vh; overflow-y:auto;">
+                <div class="alert alert-info" style="margin-bottom:12px; font-size:.82rem;">
+                    <i class="fas fa-calendar-check"></i>
+                    <span><strong>Zero Monetary Mutation:</strong> Only unpaid installment due dates are updated here. Locked gross fee, discount, net payable, and installment rupee amounts stay untouched (safe for legacy schedules).</span>
+                </div>
+                <?php
+                $editableDueRows = array_values(array_filter($installments, function ($r) {
+                    return ($r['status'] ?? '') === 'pending' && empty($r['paid_date']);
+                }));
+                if (empty($editableDueRows)): ?>
+                    <div class="empty-state"><i class="fas fa-calendar-check"></i><p>No editable unpaid pending installments.</p></div>
+                <?php else: ?>
+                    <?php foreach ($editableDueRows as $er): ?>
+                    <div style="display:grid; grid-template-columns:110px 1fr 1.2fr; gap:10px; align-items:center; margin-bottom:8px;">
+                        <div style="font-weight:700; font-size:.84rem;">Installment #<?php echo (int)$er['instalment_number']; ?></div>
+                        <input type="text" readonly value="<?php echo format_financial($er['amount'], 2); ?>" style="opacity:.75; cursor:default;">
+                        <input type="date" name="due_only_<?php echo (int)$er['instalment_number']; ?>" value="<?php echo e($er['due_date']); ?>" required>
+                    </div>
+                    <?php endforeach; ?>
+                    <div class="field" style="margin-top:12px;">
+                        <label>Reason for Due Date Change (optional)</label>
+                        <input type="text" name="due_date_reason" placeholder="e.g. Student requested 15-day extension">
+                    </div>
+                <?php endif; ?>
+            </div>
+            <div class="modal-foot">
+                <button type="button" class="btn btn-outline" onclick="closeModal('edit-installments-modal')">Cancel</button>
+                <button type="submit" class="btn btn-primary" <?php echo empty($editableDueRows) ? 'disabled' : ''; ?>><i class="fas fa-calendar-check"></i> Save Due Dates Only</button>
             </div>
         </form>
     </div>
 </div>
+
+<?php if (is_super_admin()): ?>
+<!-- ── SUPER ADMIN: INDIVIDUAL BASE FEE OVERRIDE / RECONCILIATION MODAL (OD-CF-7 / OD-CF-3 / OD-CF-4) ── -->
+<div class="modal-backdrop" id="revise-fee-modal">
+    <div class="modal" style="max-width:620px; width:94%;">
+        <div class="modal-head">
+            <h3><i class="fas fa-scale-balanced" style="color:var(--amber-ink);"></i> <span id="rf-modal-title">Revise Student Base Course Fee (Super Admin)</span></h3>
+            <button type="button" class="modal-close" onclick="closeModal('revise-fee-modal')"><i class="fas fa-xmark"></i></button>
+        </div>
+        <form method="POST" id="revise-fee-form">
+            <?php echo csrf_field(); ?>
+            <input type="hidden" name="action" value="revise_student_fee">
+            <input type="hidden" name="revision_mode" id="rf-mode" value="override">
+            <div class="modal-body" style="max-height:70vh; overflow-y:auto;">
+                <div class="alert alert-warn" style="margin-bottom:12px; font-size:.82rem;">
+                    <i class="fas fa-shield-halved"></i>
+                    <span>This authorized action modifies ONLY this individual student's locked base fee snapshot. Catalogue prices, historical paid installments, and issued invoices are never modified.</span>
+                </div>
+
+                <div class="fee-preview-grid" style="margin-bottom:14px;">
+                    <div class="fee-preview-cell">
+                        <span>Current Locked Gross</span>
+                        <strong><?php echo $locked_gross_fee !== null ? format_financial($locked_gross_fee, 2) : 'Unresolved (NULL)'; ?></strong>
+                    </div>
+                    <div class="fee-preview-cell">
+                        <span>Live Catalogue Ref</span>
+                        <strong><?php echo $catalogue_fee !== null ? format_financial($catalogue_fee, 2) : '—'; ?></strong>
+                    </div>
+                    <div class="fee-preview-cell">
+                        <span>Actual Collected</span>
+                        <strong><?php echo format_financial($total_collected, 2); ?></strong>
+                    </div>
+                    <div class="fee-preview-cell">
+                        <span>Projected Outstanding</span>
+                        <strong id="rf-preview-outstanding">—</strong>
+                    </div>
+                </div>
+
+                <div class="form-grid">
+                    <div class="field">
+                        <label>Proposed Agreed Gross Fee (₹) <span class="req">*</span></label>
+                        <input type="number" name="proposed_gross_fee" id="rf-proposed-gross" min="0" step="0.01" required value="<?php echo $locked_gross_fee !== null ? e(number_format($locked_gross_fee, 2, '.', '')) : ''; ?>" oninput="recalcRF()">
+                    </div>
+                    <div class="field">
+                        <label>Revised Discount (₹)</label>
+                        <input type="number" name="revised_discount" id="rf-revised-discount" min="0" step="0.01" value="<?php echo e(number_format((float)$student['discount_amount'], 2, '.', '')); ?>" oninput="recalcRF()">
+                    </div>
+                    <div class="field">
+                        <label>Projected Net Payable</label>
+                        <input type="text" id="rf-preview-net" readonly style="font-weight:700; opacity:.85;">
+                    </div>
+                    <div class="field">
+                        <label>Evidence Reference (optional)</label>
+                        <input type="text" name="evidence_ref" placeholder="e.g. Receipt / Email / Ticket #">
+                    </div>
+                    <div class="field full">
+                        <label>Mandatory Revision Reason <span class="req">*</span></label>
+                        <textarea name="revision_reason" rows="2" required minlength="5" placeholder="Document why this individual student's agreed base fee is being reconciled or overridden (min 5 chars)"></textarea>
+                    </div>
+                </div>
+
+                <div style="display:flex; flex-direction:column; gap:8px; margin-top:10px; font-size:.82rem;">
+                    <?php if ($student['status'] === 'approved'): ?>
+                    <label id="rf-preserve-total-wrap" style="display:none; align-items:flex-start; gap:8px; cursor:pointer;">
+                        <input type="checkbox" name="preserve_existing_total_fee" id="rf-preserve-total" value="1" onchange="recalcRF()" style="margin-top:2px; width:16px; height:16px;">
+                        <span><strong>Reconciliation Only:</strong> Preserve existing approved net payable (<?php echo format_financial($net_payable, 2); ?>) and existing installments unchanged; only record verified gross snapshot.</span>
+                    </label>
+                    <label style="display:flex; align-items:flex-start; gap:8px; cursor:pointer;">
+                        <input type="checkbox" name="auto_redistribute_pending" id="rf-auto-redist" value="1" style="margin-top:2px; width:16px; height:16px;">
+                        <span>Automatically redistribute remaining unpaid balance across existing pending installments (using exact integer paise).</span>
+                    </label>
+                    <?php endif; ?>
+                    <label id="rf-overpay-ack-wrap" style="display:none; align-items:flex-start; gap:8px; cursor:pointer; color:var(--amber-ink); font-weight:700;">
+                        <input type="checkbox" name="confirm_overpayment_ack" id="rf-overpay-ack" value="1" style="margin-top:2px; width:16px; height:16px;">
+                        <span>I acknowledge revised net payable is below actual collected payments (excess will show as account credit).</span>
+                    </label>
+                    <label style="display:flex; align-items:flex-start; gap:8px; cursor:pointer; font-weight:700;">
+                        <input type="checkbox" name="confirm_fee_revision" value="1" required style="margin-top:2px; width:16px; height:16px; accent-color:var(--accent);">
+                        <span>I confirm this individual student base fee revision and authorize logging it permanently in <code>student_fee_revisions</code>.</span>
+                    </label>
+                </div>
+            </div>
+            <div class="modal-foot">
+                <button type="button" class="btn btn-outline" onclick="closeModal('revise-fee-modal')">Cancel</button>
+                <button type="submit" class="btn btn-primary"><i class="fas fa-lock"></i> Confirm Base Fee Revision</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- ── SUPER ADMIN: SAFE REVERT APPROVAL MODAL (OD-CF-8) ── -->
+<div class="modal-backdrop" id="revert-approval-modal">
+    <div class="modal" style="max-width:520px; width:92%;">
+        <div class="modal-head">
+            <h3><i class="fas fa-rotate-left" style="color:var(--amber-ink);"></i> Safe Approval Reversal</h3>
+            <button type="button" class="modal-close" onclick="closeModal('revert-approval-modal')"><i class="fas fa-xmark"></i></button>
+        </div>
+        <form method="POST">
+            <?php echo csrf_field(); ?>
+            <input type="hidden" name="action" value="revert_to_pending">
+            <div class="modal-body">
+                <div class="alert alert-info" style="margin-bottom:12px; font-size:.82rem;">
+                    <i class="fas fa-shield-halved"></i>
+                    <span>
+                        Reverting <strong><?php echo e($student['name']); ?></strong> to pending preserves their locked course fee snapshot, registration payment, and any issued registration invoice (invoices are never deleted or auto-voided).
+                    </span>
+                </div>
+                <div class="field full">
+                    <label>Mandatory Reason for Reversal <span class="req">*</span></label>
+                    <textarea name="revert_reason" rows="2" required minlength="5" placeholder="e.g. Incorrect payment plan or PEPP kit status selected at approval (min 5 chars)"></textarea>
+                </div>
+            </div>
+            <div class="modal-foot">
+                <button type="button" class="btn btn-outline" onclick="closeModal('revert-approval-modal')">Cancel</button>
+                <button type="submit" class="btn btn-soft-amber"><i class="fas fa-rotate-left"></i> Confirm Revert to Pending</button>
+            </div>
+        </form>
+    </div>
+</div>
+<?php endif; ?>
 
 <!-- ── ADD REMARK MODAL ── -->
 <div class="modal-backdrop" id="add-remark-modal">
@@ -1904,92 +2046,233 @@ include 'includes/admin_nav.php';
 </div>
 
 <script>
-var COURSE_FEE = <?php echo is_credential_restricted('financials') ? '0' : (float)($student['course_fee'] ?? 0); ?>;
-var REG_PAID = <?php echo is_credential_restricted('financials') ? '0' : (float)($student['paid_amount'] ?? 0); ?>;
+var COURSE_FEE = <?php echo is_credential_restricted('financials') ? '0' : ($locked_gross_fee !== null ? (float)$locked_gross_fee : 0); ?>;
+var FEE_UNRESOLVED = <?php echo $fee_unresolved ? 'true' : 'false'; ?>;
+var IS_SUPER_ADMIN_CLIENT = <?php echo is_super_admin() ? 'true' : 'false'; ?>;
+var REG_PAID = <?php echo is_credential_restricted('financials') ? '0' : (float)$reg_paid; ?>;
+var TOTAL_COLLECTED_CLIENT = <?php echo is_credential_restricted('financials') ? '0' : (float)$total_collected; ?>;
 var EXISTING_INSTALLMENTS = <?php echo json_encode($installments, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP); ?>;
 var CURRENT_PLAN = <?php echo json_encode($student['payment_plan'] ?: 'One Time'); ?>;
 
-function openEditInstallmentsModal() {
+function distributePaiseSD(remainingPaise, slots) {
+    if (slots <= 0) return [];
+    if (remainingPaise <= 0) return Array(slots).fill(0);
+    if (slots === 1) return [remainingPaise];
+    if (remainingPaise % 100 === 0) {
+        var rs = Math.floor(remainingPaise / 100);
+        var base = Math.floor(rs / slots);
+        var rem = rs - (base * slots);
+        var arr = Array(slots).fill(base * 100);
+        arr[slots - 1] += rem * 100;
+        return arr;
+    }
+    var baseP = Math.floor(remainingPaise / slots);
+    var remP = remainingPaise - (baseP * slots);
+    var arrP = Array(slots).fill(baseP);
+    arrP[slots - 1] += remP;
+    return arrP;
+}
+
+function fmtInrSD(v) {
+    return '₹' + Number(v || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function switchEITab(tab) {
+    var discForm = document.getElementById('edit-installments-form');
+    var dueForm  = document.getElementById('edit-due-dates-form');
+    var btnDisc  = document.getElementById('ei-tab-btn-discount');
+    var btnDue   = document.getElementById('ei-tab-btn-due');
+    if (tab === 'due-dates') {
+        if (discForm) discForm.style.display = 'none';
+        if (dueForm)  dueForm.style.display = 'block';
+        if (btnDisc)  btnDisc.className = 'btn btn-sm btn-outline';
+        if (btnDue)   btnDue.className  = 'btn btn-sm btn-primary';
+    } else {
+        if (discForm) discForm.style.display = 'block';
+        if (dueForm)  dueForm.style.display = 'none';
+        if (btnDisc)  btnDisc.className = 'btn btn-sm btn-primary';
+        if (btnDue)   btnDue.className  = 'btn btn-sm btn-outline';
+    }
+}
+
+function openEditInstallmentsModal(tab) {
     document.getElementById('ei-discount').value = <?php echo (float)$student['discount_amount']; ?>;
     document.getElementById('ei-plan').value = CURRENT_PLAN;
+    switchEITab(tab || 'discount');
     recalcEI();
-    generateEIFields();
+    generateEIFields(false);
     openModal('edit-installments-modal');
 }
 
 function recalcEI() {
-    var disc = parseFloat(document.getElementById('ei-discount').value) || 0;
-    var net = Math.max(0, COURSE_FEE - disc);
-    document.getElementById('ei-net-payable').value = '₹' + net.toLocaleString('en-IN', {minimumFractionDigits: 2});
+    var grossP = Math.round(COURSE_FEE * 100);
+    var discP  = Math.max(0, Math.round((parseFloat(document.getElementById('ei-discount').value) || 0) * 100));
+    var netP   = Math.max(0, grossP - discP);
+    var colP   = Math.round(TOTAL_COLLECTED_CLIENT * 100);
+    var remP   = Math.max(0, netP - colP);
+    var overP  = Math.max(0, colP - netP);
+
+    var netEl = document.getElementById('ei-preview-net');
+    var remEl = document.getElementById('ei-preview-rem');
+    if (netEl) netEl.textContent = FEE_UNRESOLVED ? 'Unresolved' : fmtInrSD(netP / 100);
+    if (remEl) remEl.textContent = FEE_UNRESOLVED ? 'Unresolved' : fmtInrSD(remP / 100);
+
+    var warnBox = document.getElementById('ei-overpayment-warning');
+    var warnTxt = document.getElementById('ei-overpayment-text');
+    var submitBtn = document.getElementById('ei-submit-btn');
+    if (warnBox && warnTxt) {
+        if (!FEE_UNRESOLVED && overP > 0) {
+            warnBox.style.display = 'flex';
+            warnTxt.textContent = 'Overpayment Warning: Revised net payable (' + fmtInrSD(netP / 100) + ') is below actual collected (' + fmtInrSD(colP / 100) + ') by ' + fmtInrSD(overP / 100) + '. Negative balances and silent refunds are not allowed.';
+            if (submitBtn && !IS_SUPER_ADMIN_CLIENT) submitBtn.disabled = true;
+        } else {
+            warnBox.style.display = 'none';
+            if (submitBtn && !FEE_UNRESOLVED) submitBtn.disabled = false;
+        }
+    }
+    updateEISumStatus();
 }
 
-function generateEIFields() {
+function generateEIFields(autoSplit) {
     var plan = document.getElementById('ei-plan').value;
-    var count = 1;
-    if (plan !== 'One Time') {
-        count = parseInt(plan) || 1;
-    }
-
+    var count = (plan !== 'One Time') ? (parseInt(plan, 10) || 1) : 1;
     var container = document.getElementById('ei-fields-container');
     container.innerHTML = '';
 
-    // Check for in-flight payment submissions awaiting review
     var inFlightInst = EXISTING_INSTALLMENTS.find(inst => inst.status === 'pending' && inst.paid_date);
-    var submitBtn = document.querySelector('#edit-installments-form button[type="submit"]');
+    var submitBtn = document.getElementById('ei-submit-btn');
 
     if (inFlightInst) {
         if (submitBtn) submitBtn.disabled = true;
         var alertDiv = document.createElement('div');
-        alertDiv.className = 'alert alert-danger';
+        alertDiv.className = 'alert alert-error';
         alertDiv.style.cssText = 'margin-bottom:12px; font-size:0.82rem; line-height:1.4;';
-        alertDiv.innerHTML = '<i class="fas fa-triangle-exclamation"></i> <strong>Payment Awaiting Review:</strong> Installment #' + inFlightInst.instalment_number + ' has a submitted payment receipt awaiting admin verification. The schedule cannot be modified until this payment is approved or rejected.';
+        alertDiv.innerHTML = '<i class="fas fa-triangle-exclamation"></i> <span><strong>Payment Awaiting Review:</strong> Installment #' + inFlightInst.instalment_number + ' has a submitted payment receipt awaiting verification. Approve or reject it first.</span>';
         container.appendChild(alertDiv);
-    } else {
-        if (submitBtn) submitBtn.disabled = false;
+    } else if (submitBtn && !FEE_UNRESOLVED) {
+        submitBtn.disabled = false;
     }
 
     if (count <= 1) {
         var emptyMsg = document.createElement('div');
-        emptyMsg.style.cssText = 'font-size:0.8rem; color:var(--text-muted);';
+        emptyMsg.className = 'cell-sub';
         emptyMsg.innerText = 'One-time payment plan. No future installments scheduled.';
         container.appendChild(emptyMsg);
+        updateEISumStatus();
         return;
     }
 
+    var grossP = Math.round(COURSE_FEE * 100);
+    var discP  = Math.max(0, Math.round((parseFloat(document.getElementById('ei-discount').value) || 0) * 100));
+    var remP   = Math.max(0, Math.max(0, grossP - discP) - Math.round(TOTAL_COLLECTED_CLIENT * 100));
+
+    var unpaidNums = [];
+    for (var k = 2; k <= count; k++) {
+        var exK = EXISTING_INSTALLMENTS.find(inst => parseInt(inst.instalment_number, 10) === k);
+        var isPaidK = exK && (exK.status === 'approved' || exK.status === 'paid');
+        if (!isPaidK) unpaidNums.push(k);
+    }
+    var splitParts = distributePaiseSD(remP, unpaidNums.length);
+    var splitMap = {};
+    unpaidNums.forEach(function (num, idx) { splitMap[num] = splitParts[idx]; });
+
     for (var i = 2; i <= count; i++) {
-        var existing = EXISTING_INSTALLMENTS.find(inst => parseInt(inst.instalment_number) === i);
-        var amt = existing ? parseFloat(existing.amount) : '';
-        var due = existing ? existing.due_date : '';
+        var existing = EXISTING_INSTALLMENTS.find(inst => parseInt(inst.instalment_number, 10) === i);
         var status = existing ? existing.status : 'pending';
         var isApproved = existing && (status === 'approved' || status === 'paid');
         var isInFlight = existing && status === 'pending' && existing.paid_date;
         var isLocked = isApproved || isInFlight;
 
-        var statusBadge = '<span class="badge gray">Pending</span>';
-        if (isApproved) {
-            statusBadge = '<span class="badge green">Paid</span>';
-        } else if (isInFlight) {
-            statusBadge = '<span class="badge amber" style="background:#fef3c7; color:#92400e; border:1px solid #fcd34d;">Review Req.</span>';
+        var amt = existing ? parseFloat(existing.amount) : '';
+        if (!isLocked && (autoSplit || amt === '')) {
+            amt = ((splitMap[i] || 0) / 100).toFixed(2).replace(/\.00$/, '');
+        }
+        var due = existing ? existing.due_date : '';
+        if (!due && !isLocked) {
+            var dDef = new Date(); dDef.setMonth(dDef.getMonth() + (i - 1));
+            due = dDef.toISOString().slice(0, 10);
         }
 
+        var statusBadge = isApproved
+            ? '<span class="badge green">Paid</span>'
+            : (isInFlight ? '<span class="badge amber">Review Req.</span>' : '<span class="badge gray">Unpaid</span>');
+
         var row = document.createElement('div');
-        row.style.display = 'flex';
-        row.style.gap = '10px';
-        row.style.alignItems = 'center';
-        row.style.marginBottom = '8px';
-        row.innerHTML = `
-            <div style="font-weight:700; font-size:0.8rem; width:100px;">Installment #${i}:</div>
-            <div style="flex:1;">
-                <input type="number" name="inst_${i}_amount" value="${amt}" placeholder="Amount" min="1" step="0.01" required class="form-input" style="padding:6px 10px;" ${isLocked ? 'readonly style="background:var(--gray-100); color:var(--text-muted);"' : ''}>
-            </div>
-            <div style="flex:1.2;">
-                <input type="date" name="inst_${i}_due_date" value="${due}" required class="form-input" style="padding:6px 10px;" ${isLocked ? 'readonly style="background:var(--gray-100); color:var(--text-muted);"' : ''}>
-            </div>
-            <div style="width:80px; font-size:0.75rem; text-align:right; font-weight:700;">
-                ${statusBadge}
-            </div>
-        `;
+        row.style.cssText = 'display:flex; gap:10px; align-items:center; margin-bottom:8px;';
+        row.innerHTML =
+            '<div style="font-weight:700; font-size:0.8rem; width:100px;">Installment #' + i + ':</div>' +
+            '<div style="flex:1;"><input type="number" name="inst_' + i + '_amount" value="' + amt + '" min="1" step="0.01" required class="form-input ei-amt-input" data-locked="' + (isLocked ? '1' : '0') + '" oninput="updateEISumStatus()" style="padding:6px 10px;' + (isLocked ? ' opacity:.7;' : '') + '"' + (isLocked ? ' readonly' : '') + '></div>' +
+            '<div style="flex:1.2;"><input type="date" name="inst_' + i + '_due_date" value="' + due + '" required class="form-input" style="padding:6px 10px;' + (isLocked ? ' opacity:.7;' : '') + '"' + (isLocked ? ' readonly' : '') + '></div>' +
+            '<div style="width:82px; font-size:0.75rem; text-align:right; font-weight:700;">' + statusBadge + '</div>';
         container.appendChild(row);
+    }
+    updateEISumStatus();
+}
+
+function updateEISumStatus() {
+    var statusEl = document.getElementById('ei-sum-status');
+    if (!statusEl) return;
+    var grossP = Math.round(COURSE_FEE * 100);
+    var discP  = Math.max(0, Math.round((parseFloat(document.getElementById('ei-discount').value) || 0) * 100));
+    var remP   = Math.max(0, Math.max(0, grossP - discP) - Math.round(TOTAL_COLLECTED_CLIENT * 100));
+    var schedP = 0;
+    document.querySelectorAll('#ei-fields-container .ei-amt-input').forEach(function (inp) {
+        if (inp.dataset.locked !== '1') {
+            schedP += Math.round((parseFloat(inp.value) || 0) * 100);
+        }
+    });
+    if (remP === 0 && schedP === 0) {
+        statusEl.style.color = 'var(--green-ink)';
+        statusEl.textContent = 'Exact Match: ₹0.00 remaining balance.';
+    } else if (schedP === remP) {
+        statusEl.style.color = 'var(--green-ink)';
+        statusEl.textContent = 'Exact Match: Scheduled unpaid (' + fmtInrSD(schedP / 100) + ') equals remaining balance (' + fmtInrSD(remP / 100) + ').';
+    } else {
+        statusEl.style.color = 'var(--red-ink)';
+        statusEl.textContent = 'Mismatch: Scheduled unpaid (' + fmtInrSD(schedP / 100) + ') must equal remaining balance (' + fmtInrSD(remP / 100) + ').';
+    }
+}
+
+function validateAtomicDiscountForm() {
+    if (FEE_UNRESOLVED) {
+        alert('Historical course fee is unresolved. Super Admin must reconcile the base fee first.');
+        return false;
+    }
+    return true;
+}
+
+function openReviseFeeModal(mode) {
+    var m = (mode === 'reconcile') ? 'reconcile' : 'override';
+    var modeEl = document.getElementById('rf-mode');
+    if (modeEl) modeEl.value = m;
+    var titleEl = document.getElementById('rf-modal-title');
+    if (titleEl) titleEl.textContent = (m === 'reconcile') ? 'Reconcile Historical Course Fee (Super Admin)' : 'Revise Individual Student Base Fee (Super Admin)';
+    var presWrap = document.getElementById('rf-preserve-total-wrap');
+    if (presWrap) presWrap.style.display = (m === 'reconcile') ? 'flex' : 'none';
+    recalcRF();
+    openModal('revise-fee-modal');
+}
+
+function recalcRF() {
+    var gEl = document.getElementById('rf-proposed-gross');
+    var dEl = document.getElementById('rf-revised-discount');
+    if (!gEl) return;
+    var gP = Math.max(0, Math.round((parseFloat(gEl.value) || 0) * 100));
+    var dP = Math.max(0, Math.round((parseFloat(dEl ? dEl.value : 0) || 0) * 100));
+    var pres = document.getElementById('rf-preserve-total')?.checked;
+    var netP = pres ? Math.round(<?php echo (float)$net_payable; ?> * 100) : Math.max(0, gP - dP);
+    var colP = Math.round(TOTAL_COLLECTED_CLIENT * 100);
+    var remP = Math.max(0, netP - colP);
+    var netDisp = document.getElementById('rf-preview-net');
+    var outDisp = document.getElementById('rf-preview-outstanding');
+    if (netDisp) netDisp.value = fmtInrSD(netP / 100);
+    if (outDisp) outDisp.textContent = fmtInrSD(remP / 100);
+    var ackWrap = document.getElementById('rf-overpay-ack-wrap');
+    var ackCb   = document.getElementById('rf-overpay-ack');
+    if (ackWrap) {
+        var over = (!pres && netP < colP);
+        ackWrap.style.display = over ? 'flex' : 'none';
+        if (ackCb) ackCb.required = over;
     }
 }
 
@@ -2337,8 +2620,8 @@ function openStatusChangeModal(userId, name, status) {
                             <div class="preview-label">Current Course</div>
                             <div class="preview-value"><?php echo htmlspecialchars($student['pepp_course']); ?></div>
 
-                            <div class="preview-label">Course Fee (Catalog)</div>
-                            <div class="preview-value">₹<?php echo number_format($student['course_fee'] ?? 0, 2); ?></div>
+                            <div class="preview-label">Locked Enrolled Course Fee</div>
+                            <div class="preview-value"><?php echo $locked_gross_fee !== null ? '₹' . number_format($locked_gross_fee, 2) : 'Unresolved'; ?></div>
 
                             <div class="preview-label">Payment Plan</div>
                             <div class="preview-value"><?php echo htmlspecialchars($student['payment_plan'] ?: 'One Time'); ?></div>
@@ -2403,11 +2686,12 @@ function openStatusChangeModal(userId, name, status) {
                     <select name="target_course_id" id="mc-target-course" required onchange="calculateMigration()" class="form-input" style="height: 38px;">
                         <option value="">-- Choose Course --</option>
                         <?php foreach ($all_eligible_courses as $c):
-                            $isLower = (float)$c['total_fee'] < (float)($student['course_fee'] ?? 0);
+                            $baseForCompare = ($locked_gross_fee !== null) ? (float)$locked_gross_fee : (float)($student['course_fee'] ?? 0);
+                            $isLower = (float)$c['total_fee'] < $baseForCompare;
                             $displayFee = '₹' . number_format($c['total_fee'], 0);
                             $optLabel = htmlspecialchars($c['course_name']) . " (" . $displayFee . ")";
                             if ($isLower) {
-                                $optLabel .= " - [Not eligible — lower fee]";
+                                $optLabel .= " - [Not eligible — lower fee than locked enrolled fee]";
                             }
                         ?>
                             <option value="<?php echo $c['id']; ?>" data-fee="<?php echo (float)$c['total_fee']; ?>" <?php echo $isLower ? 'disabled style="color:var(--text-muted); font-style:italic;"' : ''; ?>>
@@ -2528,7 +2812,7 @@ function openStatusChangeModal(userId, name, status) {
 
 <script>
 var MC_TOTAL_COLLECTED = <?php echo (float)$total_collected; ?>;
-var MC_CURRENT_FEE = <?php echo (float)($student['course_fee'] ?? 0); ?>;
+var MC_CURRENT_FEE = <?php echo ($locked_gross_fee !== null) ? (float)$locked_gross_fee : (float)($student['course_fee'] ?? 0); ?>;
 var MC_EXISTING_INSTALLMENTS = <?php echo json_encode($installments, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP); ?>;
 var MC_CURRENT_PLAN = <?php echo json_encode($student['payment_plan'] ?: 'One Time'); ?>;
 

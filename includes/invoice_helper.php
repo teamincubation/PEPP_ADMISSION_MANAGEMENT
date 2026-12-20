@@ -22,6 +22,7 @@ $__pdf_inc  = __DIR__ . '/pdf_invoice.php';
 $__mail_inc = __DIR__ . '/invoice_mailer.php';
 if (file_exists($__pdf_inc))  { require_once $__pdf_inc; }
 if (file_exists($__mail_inc)) { require_once $__mail_inc; }
+if (file_exists(__DIR__ . '/fee_service.php')) { require_once __DIR__ . '/fee_service.php'; }
 
 function invoice_setting($pdo, $name, $default = '') {
     try {
@@ -43,12 +44,11 @@ function gst_account_id($pdo) {
 }
 
 function invoices_table_exists($pdo) {
-    static $exists = null;
-    if ($exists === null) {
-        try { $exists = (bool)$pdo->query("SHOW TABLES LIKE 'invoices'")->fetchColumn(); }
-        catch (Exception $e) { $exists = false; }
+    if (function_exists('pepp_fee_table_exists')) {
+        return pepp_fee_table_exists($pdo, 'invoices');
     }
-    return $exists;
+    try { return (bool)$pdo->query("SHOW TABLES LIKE 'invoices'")->fetchColumn(); }
+    catch (Exception $e) { return false; }
 }
 
 /** Atomically allocate the next invoice number. Must NOT be called inside an open transaction. */
@@ -105,8 +105,13 @@ function generate_payment_invoice($pdo, array $opts) {
         $amount = round((float)$opts['amount'], 2);
         if ($amount <= 0) return [false, 'Zero amount - no invoice needed.', null, null];
 
-        // Already invoiced?
-        $stmt = $pdo->prepare("SELECT id, invoice_no FROM invoices WHERE source = ? AND source_ref = ? LIMIT 1");
+        // Already has an active invoice for this exact payment? (OD-CF-8: idempotent reuse on re-approval; never duplicate)
+        $hasInvStatusCol = function_exists('pepp_fee_column_exists') && pepp_fee_column_exists($pdo, 'invoices', 'status');
+        if ($hasInvStatusCol) {
+            $stmt = $pdo->prepare("SELECT id, invoice_no FROM invoices WHERE source = ? AND source_ref = ? AND status = 'active' LIMIT 1");
+        } else {
+            $stmt = $pdo->prepare("SELECT id, invoice_no FROM invoices WHERE source = ? AND source_ref = ? LIMIT 1");
+        }
         $stmt->execute([$source, $ref]);
         if ($ex = $stmt->fetch()) {
             return [true, 'Invoice already exists: ' . $ex['invoice_no'], (int)$ex['id'], $ex['invoice_no']];

@@ -1403,3 +1403,95 @@ html.theme-dark .task-dropdown-foot {
     .hrms-grid-3 { grid-template-columns: 1fr; }
     .hrms-span-2 { grid-column: span 1; }
 }
+
+/* ============================================================
+   Course Fee Protection & Financial Reconciliation UI (Light / Dark / Sepia)
+   ============================================================ */
+.fee-change-confirm-box {
+    background: var(--surface, #f8fafc);
+    border: 1.5px solid var(--border, #e2e8f0);
+    border-radius: 12px;
+    padding: 14px 16px;
+    color: var(--foreground, #0f172a);
+}
+.fee-protection-pill {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--blue-soft, #eff6ff);
+    color: var(--blue-ink, #1e40af);
+    border: 1px solid rgba(59, 130, 246, 0.25);
+    font-size: 0.81rem;
+    line-height: 1.45;
+}
+.fee-preview-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+}
+.fee-preview-cell {
+    background: var(--surface, #f8fafc);
+    border: 1px solid var(--border, #e2e8f0);
+    border-radius: 10px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+.fee-preview-cell span {
+    font-size: 0.68rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted-foreground, #64748b);
+}
+.fee-preview-cell strong {
+    font-size: 0.94rem;
+    font-weight: 800;
+    color: var(--foreground, #0f172a);
+}
+@media (max-width: 680px) {
+    .fee-preview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+html.theme-dark .fee-change-confirm-box,
+html.theme-dark .fee-preview-cell {
+    background: var(--card, #1f2937);
+    border-color: var(--border, #374151);
+    color: var(--foreground, #f3f4f6);
+}
+html.theme-dark .fee-preview-cell strong { color: #f8fafc; }
+html.theme-dark .fee-protection-pill {
+    background: rgba(30, 58, 138, 0.35);
+    color: #bfdbfe;
+    border-color: rgba(96, 165, 250, 0.35);
+}
+html.theme-dark #migrate-course-modal .modal-body,
+html.theme-dark #migrate-course-modal .preview-value,
+html.theme-dark #migrate-course-modal .mini-info-card .mic-val,
+html.theme-dark #migrate-course-modal .breakdown-table td,
+html.theme-dark #migrate-course-modal .summary-box input {
+    color: var(--foreground, #f3f4f6);
+}
+html.theme-dark #migrate-course-modal .preview-card,
+html.theme-dark #migrate-course-modal .summary-box,
+html.theme-dark #migrate-course-modal .mini-info-card,
+html.theme-dark #migrate-course-modal .immediate-pay-row,
+html.theme-dark #migrate-course-modal .breakdown-table th {
+    background: var(--card, #1f2937);
+    border-color: var(--border, #374151);
+}
+
+html.theme-sepia .fee-change-confirm-box,
+html.theme-sepia .fee-preview-cell {
+    background: var(--surface, #ffffff);
+    border-color: var(--border, #dfd1be);
+    color: var(--foreground, #433422);
+}
+html.theme-sepia .fee-protection-pill {
+    background: #fef3c7;
+    color: #78350f;
+    border-color: #f59e0b;
+}
