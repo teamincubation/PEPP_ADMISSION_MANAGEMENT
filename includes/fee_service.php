@@ -200,20 +200,245 @@ function pepp_fee_for_share(PDO $pdo): string {
  * 3. SERVER-SIGNED HMAC REGISTRATION FEE QUOTES (OD-CF-2)
  * ============================================================================ */
 
-function pepp_fee_quote_signing_key(): string {
-    if (defined('FEE_QUOTE_HMAC_SECRET') && FEE_QUOTE_HMAC_SECRET !== '' && FEE_QUOTE_HMAC_SECRET !== 'CHANGE_ME_FEE_QUOTE') {
-        return (string)FEE_QUOTE_HMAC_SECRET;
+/**
+ * Validate an HMAC signing secret (BLK-P3-4): must be a trimmed string of at least
+ * 32 characters (64 hex chars recommended) and must never contain a placeholder marker.
+ */
+function pepp_fee_quote_is_valid_secret($secret): bool {
+    if (!is_string($secret)) {
+        return false;
     }
-    if (defined('INVOICE_HMAC_SECRET') && INVOICE_HMAC_SECRET !== '' && INVOICE_HMAC_SECRET !== 'CHANGE_ME') {
+    if (strlen($secret) < 32 || trim($secret) !== $secret) {
+        return false;
+    }
+    if (stripos($secret, 'CHANGE_ME') !== false) {
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Log a non-secret operational warning at most once per unique code per request.
+ */
+function pepp_fee_quote_log_secret_warning(string $code, string $message): void {
+    static $logged = [];
+    if (isset($logged[$code])) {
+        return;
+    }
+    $logged[$code] = true;
+    error_log('[PEPP-FEE-QUOTE] ' . $message);
+}
+
+/**
+ * Inspect configured HMAC secret status without ever returning or exposing secret material.
+ * Used for safe deployment readiness verification and key-rotation diagnostics.
+ */
+function pepp_fee_quote_secret_status(): array {
+    $hasPrev = false;
+    $prevRaw = defined('PEPP_FEE_QUOTE_HMAC_SECRET_PREVIOUS')
+        ? PEPP_FEE_QUOTE_HMAC_SECRET_PREVIOUS
+        : getenv('PEPP_FEE_QUOTE_HMAC_SECRET_PREVIOUS');
+    if (is_string($prevRaw) && $prevRaw !== '') {
+        $hasPrev = pepp_fee_quote_is_valid_secret($prevRaw);
+    }
+
+    if (defined('PEPP_FEE_QUOTE_HMAC_SECRET')) {
+        $val = PEPP_FEE_QUOTE_HMAC_SECRET;
+        $ok = pepp_fee_quote_is_valid_secret($val);
+        return [
+            'configured'   => true,
+            'valid'        => $ok,
+            'source'       => 'PEPP_FEE_QUOTE_HMAC_SECRET',
+            'length'       => is_string($val) ? strlen($val) : 0,
+            'is_64_hex'    => is_string($val) && preg_match('/^[0-9a-f]{64}$/i', $val) === 1,
+            'has_previous' => $hasPrev,
+        ];
+    }
+
+    $envPrimary = getenv('PEPP_FEE_QUOTE_HMAC_SECRET');
+    if (is_string($envPrimary) && $envPrimary !== '') {
+        $ok = pepp_fee_quote_is_valid_secret($envPrimary);
+        return [
+            'configured'   => true,
+            'valid'        => $ok,
+            'source'       => 'ENV_PEPP_FEE_QUOTE_HMAC_SECRET',
+            'length'       => strlen($envPrimary),
+            'is_64_hex'    => preg_match('/^[0-9a-f]{64}$/i', $envPrimary) === 1,
+            'has_previous' => $hasPrev,
+        ];
+    }
+
+    if (defined('FEE_QUOTE_HMAC_SECRET') && FEE_QUOTE_HMAC_SECRET !== 'CHANGE_ME_FEE_QUOTE') {
+        $val = FEE_QUOTE_HMAC_SECRET;
+        $ok = pepp_fee_quote_is_valid_secret($val);
+        return [
+            'configured'   => true,
+            'valid'        => $ok,
+            'source'       => 'FEE_QUOTE_HMAC_SECRET',
+            'length'       => is_string($val) ? strlen($val) : 0,
+            'is_64_hex'    => is_string($val) && preg_match('/^[0-9a-f]{64}$/i', $val) === 1,
+            'has_previous' => $hasPrev,
+        ];
+    }
+
+    $envLegacy = getenv('FEE_QUOTE_HMAC_SECRET');
+    if (is_string($envLegacy) && $envLegacy !== '') {
+        $ok = pepp_fee_quote_is_valid_secret($envLegacy);
+        return [
+            'configured'   => true,
+            'valid'        => $ok,
+            'source'       => 'ENV_FEE_QUOTE_HMAC_SECRET',
+            'length'       => strlen($envLegacy),
+            'is_64_hex'    => preg_match('/^[0-9a-f]{64}$/i', $envLegacy) === 1,
+            'has_previous' => $hasPrev,
+        ];
+    }
+
+    if (defined('INVOICE_HMAC_SECRET') && pepp_fee_quote_is_valid_secret(INVOICE_HMAC_SECRET)) {
+        return [
+            'configured'   => false,
+            'valid'        => true,
+            'source'       => 'INVOICE_HMAC_SECRET_DERIVED',
+            'length'       => 64,
+            'is_64_hex'    => true,
+            'has_previous' => $hasPrev,
+        ];
+    }
+
+    if (defined('DB_PASS') && is_string(DB_PASS) && strlen(DB_PASS) >= 8) {
+        return [
+            'configured'   => false,
+            'valid'        => true,
+            'source'       => 'DB_CREDENTIAL_DERIVED_FALLBACK',
+            'length'       => 64,
+            'is_64_hex'    => true,
+            'has_previous' => $hasPrev,
+        ];
+    }
+
+    return [
+        'configured'   => false,
+        'valid'        => false,
+        'source'       => 'MISSING',
+        'length'       => 0,
+        'is_64_hex'    => false,
+        'has_previous' => $hasPrev,
+    ];
+}
+
+/**
+ * Resolve the active HMAC-SHA256 signing key.
+ * Fails safely (returns null) if an explicitly configured secret is invalid/weak/placeholder
+ * or if no strong secret/fallback exists. Never signs with a weak or hardcoded placeholder.
+ */
+function pepp_fee_quote_signing_key(): ?string {
+    if (defined('PEPP_FEE_QUOTE_HMAC_SECRET')) {
+        if (pepp_fee_quote_is_valid_secret(PEPP_FEE_QUOTE_HMAC_SECRET)) {
+            return (string)PEPP_FEE_QUOTE_HMAC_SECRET;
+        }
+        pepp_fee_quote_log_secret_warning(
+            'invalid_primary',
+            'Configured PEPP_FEE_QUOTE_HMAC_SECRET is invalid, placeholder, or shorter than 32 chars; failing closed.'
+        );
+        return null;
+    }
+
+    $envPrimary = getenv('PEPP_FEE_QUOTE_HMAC_SECRET');
+    if (is_string($envPrimary) && $envPrimary !== '') {
+        if (pepp_fee_quote_is_valid_secret($envPrimary)) {
+            return $envPrimary;
+        }
+        pepp_fee_quote_log_secret_warning(
+            'invalid_env_primary',
+            'Environment PEPP_FEE_QUOTE_HMAC_SECRET is invalid, placeholder, or shorter than 32 chars; failing closed.'
+        );
+        return null;
+    }
+
+    if (defined('FEE_QUOTE_HMAC_SECRET') && FEE_QUOTE_HMAC_SECRET !== 'CHANGE_ME_FEE_QUOTE') {
+        if (pepp_fee_quote_is_valid_secret(FEE_QUOTE_HMAC_SECRET)) {
+            return (string)FEE_QUOTE_HMAC_SECRET;
+        }
+        pepp_fee_quote_log_secret_warning(
+            'invalid_alias',
+            'Configured FEE_QUOTE_HMAC_SECRET is invalid, placeholder, or shorter than 32 chars; failing closed.'
+        );
+        return null;
+    }
+
+    $envLegacy = getenv('FEE_QUOTE_HMAC_SECRET');
+    if (is_string($envLegacy) && $envLegacy !== '') {
+        if (pepp_fee_quote_is_valid_secret($envLegacy)) {
+            return $envLegacy;
+        }
+        pepp_fee_quote_log_secret_warning(
+            'invalid_env_alias',
+            'Environment FEE_QUOTE_HMAC_SECRET is invalid, placeholder, or shorter than 32 chars; failing closed.'
+        );
+        return null;
+    }
+
+    if (defined('INVOICE_HMAC_SECRET') && pepp_fee_quote_is_valid_secret(INVOICE_HMAC_SECRET)) {
+        pepp_fee_quote_log_secret_warning(
+            'derived_invoice_fallback',
+            'Dedicated PEPP_FEE_QUOTE_HMAC_SECRET not configured; using domain-separated INVOICE_HMAC_SECRET fallback.'
+        );
         return hash('sha256', 'pepp_fee_quote_v1|' . INVOICE_HMAC_SECRET);
     }
-    $env = getenv('FEE_QUOTE_HMAC_SECRET') ?: getenv('INVOICE_HMAC_SECRET');
-    if (is_string($env) && $env !== '' && $env !== 'CHANGE_ME') {
-        return hash('sha256', 'pepp_fee_quote_v1|' . $env);
+
+    $envInv = getenv('INVOICE_HMAC_SECRET');
+    if (is_string($envInv) && pepp_fee_quote_is_valid_secret($envInv)) {
+        pepp_fee_quote_log_secret_warning(
+            'derived_env_invoice_fallback',
+            'Dedicated PEPP_FEE_QUOTE_HMAC_SECRET not configured; using domain-separated env INVOICE_HMAC_SECRET fallback.'
+        );
+        return hash('sha256', 'pepp_fee_quote_v1|' . $envInv);
     }
-    // Fail-closed secret derivation anchored to DB credentials so tokens never use a hardcoded static string
-    $dbSalt = (defined('DB_PASS') ? (string)DB_PASS : '') . '|' . (defined('DB_NAME') ? (string)DB_NAME : '') . '|' . __FILE__;
-    return hash('sha256', 'pepp_fee_quote_fallback_v1|' . $dbSalt);
+
+    // Production safety fallback only when a strong non-empty DB_PASS exists; never derive from an empty password
+    if (defined('DB_PASS') && is_string(DB_PASS) && strlen(DB_PASS) >= 8) {
+        pepp_fee_quote_log_secret_warning(
+            'derived_db_fallback',
+            'Dedicated PEPP_FEE_QUOTE_HMAC_SECRET not configured; using domain-separated DB-credential fallback.'
+        );
+        $dbSalt = DB_PASS . '|' . (defined('DB_NAME') ? (string)DB_NAME : '') . '|' . __FILE__;
+        return hash('sha256', 'pepp_fee_quote_fallback_v1|' . $dbSalt);
+    }
+
+    pepp_fee_quote_log_secret_warning(
+        'missing_secret',
+        'No valid PEPP_FEE_QUOTE_HMAC_SECRET or strong fallback available; fee quote signing failed closed.'
+    );
+    return null;
+}
+
+/**
+ * Return active + optional previous (verify-only) HMAC keys for zero-downtime key rotation.
+ * During a 35-minute rotation grace window, define PEPP_FEE_QUOTE_HMAC_SECRET_PREVIOUS
+ * alongside the new PEPP_FEE_QUOTE_HMAC_SECRET so outstanding 30-minute quotes remain valid.
+ */
+function pepp_fee_quote_verification_keys(): array {
+    $keys = [];
+    $primary = pepp_fee_quote_signing_key();
+    if ($primary !== null) {
+        $keys[] = $primary;
+    }
+    $prevRaw = defined('PEPP_FEE_QUOTE_HMAC_SECRET_PREVIOUS')
+        ? PEPP_FEE_QUOTE_HMAC_SECRET_PREVIOUS
+        : getenv('PEPP_FEE_QUOTE_HMAC_SECRET_PREVIOUS');
+    if (is_string($prevRaw) && $prevRaw !== '') {
+        if (pepp_fee_quote_is_valid_secret($prevRaw)) {
+            if ($primary === null || !hash_equals($primary, $prevRaw)) {
+                $keys[] = $prevRaw;
+            }
+        } else {
+            pepp_fee_quote_log_secret_warning(
+                'invalid_previous',
+                'Configured PEPP_FEE_QUOTE_HMAC_SECRET_PREVIOUS is invalid or too short; ignoring previous rotation key.'
+            );
+        }
+    }
+    return $keys;
 }
 
 function pepp_b64url_encode(string $data): string {
@@ -264,11 +489,29 @@ function pepp_issue_registration_fee_quote(
         'exp' => $exp,
         'ctx' => pepp_fee_quote_context_hash($context),
     ];
+    $signingKey = pepp_fee_quote_signing_key();
+    if ($signingKey === null) {
+        return [
+            'token'          => '',
+            'signed'         => false,
+            'quote_id'       => '',
+            'course_id'      => $payload['cid'],
+            'course_name'    => $payload['cn'],
+            'academic_year'  => $payload['ay'],
+            'fee_paise'      => $feePaise,
+            'fee_rupees'     => pepp_paise_to_rupees($feePaise),
+            'issued_at'      => $iat,
+            'expires_at'     => $exp,
+            'ttl_seconds'    => $exp - $iat,
+        ];
+    }
+
     $encoded = pepp_b64url_encode(json_encode($payload, JSON_UNESCAPED_UNICODE));
-    $sig = pepp_b64url_encode(hash_hmac('sha256', $encoded, pepp_fee_quote_signing_key(), true));
+    $sig = pepp_b64url_encode(hash_hmac('sha256', $encoded, $signingKey, true));
 
     return [
         'token'          => $encoded . '.' . $sig,
+        'signed'         => true,
         'quote_id'       => $qid,
         'course_id'      => $payload['cid'],
         'course_name'    => $payload['cn'],
@@ -302,8 +545,19 @@ function pepp_verify_registration_fee_quote(
     if ($encoded === '' || $sig === '') {
         return $fail;
     }
-    $expectedSig = pepp_b64url_encode(hash_hmac('sha256', $encoded, pepp_fee_quote_signing_key(), true));
-    if (!hash_equals($expectedSig, $sig)) {
+    $verifyKeys = pepp_fee_quote_verification_keys();
+    if (empty($verifyKeys)) {
+        return ['status' => 'invalid', 'payload' => null, 'reason' => 'Fee quote verification key unavailable.'];
+    }
+    $sigMatched = false;
+    foreach ($verifyKeys as $vKey) {
+        $expectedSig = pepp_b64url_encode(hash_hmac('sha256', $encoded, $vKey, true));
+        if (hash_equals($expectedSig, $sig)) {
+            $sigMatched = true;
+            break;
+        }
+    }
+    if (!$sigMatched) {
         return $fail;
     }
     $rawJson = pepp_b64url_decode($encoded);

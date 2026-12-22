@@ -2244,7 +2244,7 @@ $country_codes = [
 
                     <!-- Auto course fee + coupon -->
                     <div id="fee-box" class="fee-box" style="display:none;">
-                        <div class="fee-row"><span>Course Fee</span><span id="fee-amount">₹0</span></div>
+                        <div class="fee-row"><span>Course Fee (Inc. GST 18%)</span><span id="fee-amount">₹0</span></div>
                         <div class="fee-row fee-discount" id="fee-discount-row" style="display:none;"><span id="fee-discount-label">Discount</span><span id="fee-discount">-₹0</span></div>
                         <div class="fee-row fee-total"><span>Total Payable</span><span id="fee-payable">₹0</span></div>
                         <div id="fee-quote-note" style="font-size:0.74rem; color:#6b7280; margin-top:6px; display:none;">

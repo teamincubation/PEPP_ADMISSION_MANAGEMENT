@@ -26,11 +26,15 @@ if (!defined('BIRTHDAY_CLAIM_HMAC_SECRET')) {
     define('BIRTHDAY_CLAIM_HMAC_SECRET', getenv('BIRTHDAY_CLAIM_HMAC_SECRET') ?: 'CHANGE_ME_BIRTHDAY');
 }
 if (!defined('FEE_QUOTE_HMAC_SECRET')) {
+    $__fq_env = getenv('PEPP_FEE_QUOTE_HMAC_SECRET');
+    if (!is_string($__fq_env) || $__fq_env === '') {
+        $__fq_env = getenv('FEE_QUOTE_HMAC_SECRET');
+    }
     define(
         'FEE_QUOTE_HMAC_SECRET',
         defined('PEPP_FEE_QUOTE_HMAC_SECRET')
             ? PEPP_FEE_QUOTE_HMAC_SECRET
-            : (getenv('FEE_QUOTE_HMAC_SECRET') ?: 'CHANGE_ME_FEE_QUOTE')
+            : ((is_string($__fq_env) && $__fq_env !== '') ? $__fq_env : 'CHANGE_ME_FEE_QUOTE')
     );
 }
 
