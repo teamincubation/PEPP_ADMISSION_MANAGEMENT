@@ -753,7 +753,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'migra
 
             // Rebuild schedule data
             $new_installments_data = [];
-            $sum_installments = 0.0;
+            $sum_installments_paise = 0;
 
             // Determine starting point for dynamic scheduled fields
             $start_inst = 2;
@@ -804,17 +804,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'migra
                         'payment_account_id' => $pay_account
                     ];
                 } else {
-                    // Upcoming pending installment from modal post inputs
-                    $amt = max(0.0, floatval($_POST["inst_{$i}_amount"] ?? 0));
+                    // Upcoming pending installment from modal post inputs (exact integer paise)
+                    $amtPaise = pepp_parse_non_negative_paise($_POST["inst_{$i}_amount"] ?? 0, "Installment #$i amount");
                     $due = $_POST["inst_{$i}_due_date"] ?? '';
-                    if ($amt < 1) {
-                        throw new Exception("Installment #$i amount must be at least ₹1.");
+                    if ($amtPaise < 100) {
+                        throw new Exception("Installment #$i amount must be at least ₹1.00.");
                     }
                     if (empty($due)) {
                         throw new Exception("Due date for installment #$i is required.");
                     }
                     $new_installments_data[$i] = [
-                        'amount' => $amt,
+                        'amount' => pepp_paise_to_decimal_str($amtPaise),
                         'due_date' => $due,
                         'status' => 'pending',
                         'paid_amount' => null,
@@ -823,13 +823,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'migra
                         'payment_mode' => null,
                         'payment_account_id' => null
                     ];
-                    $sum_installments += $amt;
+                    $sum_installments_paise += $amtPaise;
                 }
             }
 
-            // Check that scheduled pending installments equal the expected balance
-            if ($new_outstanding > 0 && round($sum_installments, 2) !== round($new_outstanding, 2)) {
-                throw new Exception("Total scheduled installments (₹" . number_format($sum_installments, 2) . ") must exactly equal the remaining outstanding balance (₹" . number_format($new_outstanding, 2) . ").");
+            // Check that scheduled pending installments equal the expected balance in exact integer paise
+            if ($new_outstanding_paise > 0 && $sum_installments_paise !== $new_outstanding_paise) {
+                throw new Exception("Total scheduled installments (" . pepp_format_paise_inr($sum_installments_paise, true) . ") must exactly equal the remaining outstanding balance (" . pepp_format_paise_inr($new_outstanding_paise, true) . ").");
             }
 
             // --- WRITES START ---
@@ -1745,6 +1745,7 @@ include 'includes/admin_nav.php';
             <input type="hidden" name="action" value="edit_installments">
             <input type="hidden" name="expected_total_fee" value="<?php echo e(number_format((float)$student['total_fee'], 2, '.', '')); ?>">
             <input type="hidden" name="expected_discount" value="<?php echo e(number_format((float)$student['discount_amount'], 2, '.', '')); ?>">
+            <input type="hidden" name="expected_collected_total" value="<?php echo e(number_format((float)$total_collected, 2, '.', '')); ?>">
             <div class="modal-body" style="max-height:68vh; overflow-y:auto;">
                 <?php if ($fee_unresolved): ?>
                 <div class="alert alert-error" style="margin-bottom:12px;">

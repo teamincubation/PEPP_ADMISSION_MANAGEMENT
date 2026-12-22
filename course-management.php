@@ -506,7 +506,7 @@ include 'includes/admin_nav.php';
 
 <!-- ── PRICE HISTORY MODAL ── -->
 <div class="modal-backdrop" id="price-history-modal">
-    <div class="modal" style="max-width:780px;">
+    <div class="modal" style="max-width:960px; width:94vw;">
         <div class="modal-head">
             <h3><i class="fas fa-clock-rotate-left" style="color:var(--accent);"></i> Catalogue Price History — <span id="ph-title">All Courses</span></h3>
             <button type="button" class="modal-close" onclick="closeModal('price-history-modal')"><i class="fas fa-xmark"></i></button>
@@ -649,7 +649,7 @@ function openPriceHistory(courseId, title) {
                     + '<td style="white-space:nowrap;">' + prevStr + ' &rarr; <strong>' + newStr + '</strong></td>'
                     + '<td><span class="badge ' + badgeCls + '">' + escapeHtmlSafe(h.change_type) + '</span></td>'
                     + '<td class="cell-sub">' + escapeHtmlSafe(h.protected_students_count) + '</td>'
-                    + '<td><div class="cell-main" style="font-size:.8rem;">' + escapeHtmlSafe(h.changed_by_username) + '</div><div class="cell-sub">' + escapeHtmlSafe(h.reason || '—') + '</div></td>'
+                    + '<td style="white-space:normal; word-break:break-word; min-width:190px; max-width:280px;"><div class="cell-main" style="font-size:.8rem;">' + escapeHtmlSafe(h.changed_by_username) + '</div><div class="cell-sub" style="white-space:normal; word-break:break-word;">' + escapeHtmlSafe(h.reason || '—') + '</div></td>'
                     + '</tr>';
             });
             html += '</tbody></table></div>';

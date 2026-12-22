@@ -966,6 +966,8 @@ function pepp_adjust_discount_and_schedule_tx(PDO $pdo, string $userId, array $i
         ? trim((string)$input['expected_total_fee']) : null;
     $expectedDiscountStr = isset($input['expected_discount']) && $input['expected_discount'] !== ''
         ? trim((string)$input['expected_discount']) : null;
+    $expectedCollectedStr = isset($input['expected_collected_total']) && $input['expected_collected_total'] !== ''
+        ? trim((string)$input['expected_collected_total']) : null;
     $allowOverpaymentReconcile = !empty($input['confirm_overpayment_reconciliation']) && !empty($actor['is_super_admin']);
 
     $nowSql = pepp_fee_now_sql($pdo);
@@ -1007,7 +1009,7 @@ function pepp_adjust_discount_and_schedule_tx(PDO $pdo, string $userId, array $i
         $existingRows = $stI->fetchAll(PDO::FETCH_ASSOC);
 
         foreach ($existingRows as $row) {
-            if ((string)$row['status'] === 'pending' && !empty($row['paid_date'])) {
+            if ((string)$row['status'] === 'submitted' || ((string)$row['status'] === 'pending' && !empty($row['paid_date']))) {
                 $instNum = (int)$row['instalment_number'];
                 throw new RuntimeException("Installment schedule cannot be adjusted while a payment is awaiting review for installment #{$instNum}. Approve or reject that payment first.");
             }
@@ -1043,6 +1045,9 @@ function pepp_adjust_discount_and_schedule_tx(PDO $pdo, string $userId, array $i
 
         $regPaidPaise = pepp_rupees_to_paise($user['paid_amount'] ?? 0);
         $totalCollectedPaise = $regPaidPaise + $approvedInstPaidPaise;
+        if ($expectedCollectedStr !== null && pepp_rupees_to_paise($expectedCollectedStr) !== $totalCollectedPaise) {
+            throw new RuntimeException('A payment was recorded or updated for this student in another session. Please refresh the page and retry.');
+        }
 
         // OD-CF-9 Overpayment Guard: if revised net payable < actual collected, require separate Super Admin reconciliation
         if ($newTotalFeePaise < $totalCollectedPaise && !$allowOverpaymentReconcile) {
@@ -1487,7 +1492,7 @@ function pepp_safe_revert_approval_tx(PDO $pdo, string $userId, string $reason, 
         $insts = $stI->fetchAll(PDO::FETCH_ASSOC);
         foreach ($insts as $inst) {
             $ist = (string)($inst['status'] ?? 'pending');
-            if (in_array($ist, ['approved', 'paid'], true) || !empty($inst['paid_date'])) {
+            if (in_array($ist, ['approved', 'paid', 'submitted'], true) || !empty($inst['paid_date'])) {
                 throw new RuntimeException(
                     'Approval reversal blocked: Installment #' . (int)$inst['instalment_number'] .
                     ' already has a paid or submitted payment record. Use Course Migration, Discount Adjustment, or explicit Fee Revision instead.'
