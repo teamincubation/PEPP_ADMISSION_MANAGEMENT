@@ -19,6 +19,7 @@ if (!function_exists('hrms_report_catalog')) {
             'early_departure' => ['label' => 'Early Departure Report',        'icon' => 'fas fa-person-walking-arrow-right'],
             'incomplete'      => ['label' => 'Incomplete Attendance Report',  'icon' => 'fas fa-triangle-exclamation'],
             'regularization'  => ['label' => 'Regularization History',        'icon' => 'fas fa-clock-rotate-left'],
+            'leave'           => ['label' => 'Leave & LWP Report',            'icon' => 'fas fa-calendar-minus'],
         ];
     }
 }
@@ -127,6 +128,62 @@ if (!function_exists('hrms_generate_report_data')) {
         $per_page = max(5, min(200, $per_page));
         $limitSql = $all_rows ? 'LIMIT 10000' : '';
 
+        if ($report_type === 'leave') {
+            $w = ['1=1'];
+            $p = [];
+            $from = !empty($filters['from_date']) ? hrms_normalize_date((string)$filters['from_date'], false, 'From Date') : null;
+            $to = !empty($filters['to_date']) ? hrms_normalize_date((string)$filters['to_date'], false, 'To Date') : null;
+            $month = trim((string)($filters['month'] ?? ''));
+            if ($month !== '') {
+                if (!preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', $month)) {
+                    throw new InvalidArgumentException('Invalid Month filter. Expected YYYY-MM.', 422);
+                }
+                if (!$from && !$to) {
+                    $from = $month . '-01';
+                    $to = date('Y-m-t', strtotime($from));
+                }
+            }
+            if ($from) { $w[] = 'lr.end_date >= ?'; $p[] = $from; }
+            if ($to) { $w[] = 'lr.start_date <= ?'; $p[] = $to; }
+            if (!empty($filters['employee_id'])) { $w[] = 'lr.employee_id = ?'; $p[] = (int)$filters['employee_id']; }
+            if (!empty($filters['department'])) { $w[] = 'e.department = ?'; $p[] = trim((string)$filters['department']); }
+            if (!empty($filters['designation'])) { $w[] = 'e.designation = ?'; $p[] = trim((string)$filters['designation']); }
+            if (!empty($filters['status']) && in_array($filters['status'], ['pending','returned','approved','rejected','cancelled','revoked'], true)) {
+                $w[] = 'lr.status = ?'; $p[] = $filters['status'];
+            }
+            $whereSql = implode(' AND ', $w);
+            $cntSt = $pdo->prepare("SELECT COUNT(*) FROM hrms_leave_requests lr INNER JOIN employees e ON e.id = lr.employee_id WHERE {$whereSql}");
+            $cntSt->execute($p);
+            $total = (int)$cntSt->fetchColumn();
+            $totalPages = max(1, (int)ceil($total / $per_page));
+            if (!$all_rows) {
+                if ($page > $totalPages) { $page = $totalPages; }
+                $offset = ($page - 1) * $per_page;
+                $limitSql = "LIMIT {$per_page} OFFSET {$offset}";
+            }
+            $sql = "SELECT lr.id, e.employee_id AS emp_code, e.full_name, COALESCE(e.department,'') AS department,
+                           lr.leave_type, lr.start_date, lr.end_date, lr.day_portion,
+                           lr.total_days, lr.paid_days, lr.lwp_days, lr.status,
+                           COALESCE(rev.username, '') AS reviewer,
+                           COALESCE(lr.reviewer_remarks, '') AS reviewer_remarks
+                    FROM hrms_leave_requests lr
+                    INNER JOIN employees e ON e.id = lr.employee_id
+                    LEFT JOIN admins rev ON rev.id = lr.reviewed_by_admin_id
+                    WHERE {$whereSql}
+                    ORDER BY lr.start_date DESC, lr.id DESC {$limitSql}";
+            $st = $pdo->prepare($sql);
+            $st->execute($p);
+            return [
+                'report_type' => 'leave',
+                'columns'     => ['ID', 'Emp Code', 'Employee Name', 'Department', 'Leave Type', 'Start Date', 'End Date', 'Portion', 'Total Days', 'Paid Days', 'LWP Days', 'Status', 'Reviewer', 'Remarks'],
+                'keys'        => ['id', 'emp_code', 'full_name', 'department', 'leave_type', 'start_date', 'end_date', 'day_portion', 'total_days', 'paid_days', 'lwp_days', 'status', 'reviewer', 'reviewer_remarks'],
+                'rows'        => $st->fetchAll(PDO::FETCH_ASSOC),
+                'total'       => $total,
+                'page'        => $page,
+                'total_pages' => $totalPages,
+            ];
+        }
+
         if ($report_type === 'regularization') {
             $w = ['1=1'];
             $p = [];
@@ -214,7 +271,7 @@ if (!function_exists('hrms_generate_report_data')) {
                 $offset = ($page - 1) * $per_page;
                 $limitSql = "LIMIT {$per_page} OFFSET {$offset}";
             }
-            $sql = "SELECT e.employee_id AS emp_code, e.full_name, COALESCE(e.department,'') AS department, COALESCE(e.designation,'') AS designation,
+            $sql = "SELECT ar.employee_id AS emp_pk_id, e.employee_id AS emp_code, e.full_name, COALESCE(e.department,'') AS department, COALESCE(e.designation,'') AS designation,
                            COUNT(*) AS total_records,
                            COALESCE(SUM(CASE WHEN ar.attendance_status = 'present' THEN 1 ELSE 0 END), 0) AS present_days,
                            COALESCE(SUM(CASE WHEN ar.attendance_status = 'half_day' THEN 1 ELSE 0 END), 0) AS half_days,
@@ -232,11 +289,50 @@ if (!function_exists('hrms_generate_report_data')) {
                     ORDER BY e.full_name ASC {$limitSql}";
             $st = $pdo->prepare($sql);
             $st->execute($qp['params']);
+            $rows = $st->fetchAll(PDO::FETCH_ASSOC);
+
+            // Attach approved Paid Leave vs LWP totals cleanly (strictly ignoring pending/returned)
+            if (!empty($rows)) {
+                $empIds = array_map(static function (array $r): int { return (int)$r['emp_pk_id']; }, $rows);
+                $phE = implode(',', array_fill(0, count($empIds), '?'));
+                $lvW = ["d.is_active = 1", "r.status = 'approved'", "d.employee_id IN ({$phE})"];
+                $lvP = $empIds;
+                $rFrom = !empty($filters['from_date']) ? hrms_normalize_date((string)$filters['from_date'], false, 'From Date') : null;
+                $rTo   = !empty($filters['to_date']) ? hrms_normalize_date((string)$filters['to_date'], false, 'To Date') : null;
+                $rMon  = trim((string)($filters['month'] ?? ''));
+                if ($rMon !== '' && !$rFrom && !$rTo) {
+                    $rFrom = $rMon . '-01';
+                    $rTo   = date('Y-m-t', strtotime($rFrom));
+                }
+                if ($rFrom) { $lvW[] = 'd.leave_date >= ?'; $lvP[] = $rFrom; }
+                if ($rTo)   { $lvW[] = 'd.leave_date <= ?'; $lvP[] = $rTo; }
+                $lvSt = $pdo->prepare(
+                    "SELECT d.employee_id,
+                            COALESCE(SUM(CASE WHEN d.is_lwp = 0 THEN d.day_weight ELSE 0 END), 0) AS paid_leave_days,
+                            COALESCE(SUM(CASE WHEN d.is_lwp = 1 THEN d.day_weight ELSE 0 END), 0) AS lwp_leave_days
+                     FROM hrms_leave_request_days d
+                     INNER JOIN hrms_leave_requests r ON r.id = d.leave_request_id
+                     WHERE " . implode(' AND ', $lvW) . "
+                     GROUP BY d.employee_id"
+                );
+                $lvSt->execute($lvP);
+                $lvMap = [];
+                foreach ($lvSt->fetchAll(PDO::FETCH_ASSOC) as $lr) {
+                    $lvMap[(int)$lr['employee_id']] = $lr;
+                }
+                foreach ($rows as &$r) {
+                    $eid = (int)$r['emp_pk_id'];
+                    $r['paid_leave_days'] = number_format((float)($lvMap[$eid]['paid_leave_days'] ?? 0), 2, '.', '');
+                    $r['lwp_leave_days']  = number_format((float)($lvMap[$eid]['lwp_leave_days'] ?? 0), 2, '.', '');
+                }
+                unset($r);
+            }
+
             return [
                 'report_type' => $report_type,
-                'columns'     => ['Emp Code', 'Employee Name', 'Department', 'Designation', 'Records', 'Present', 'Half Day', 'Incomplete', 'Absent', 'Other (Leave/Off/Hol)', 'Late', 'Early Exit', 'Regularized', 'Worked Mins'],
-                'keys'        => ['emp_code', 'full_name', 'department', 'designation', 'total_records', 'present_days', 'half_days', 'incomplete_days', 'absent_days', 'other_days', 'late_count', 'early_exit_count', 'regularized_count', 'total_worked_minutes'],
-                'rows'        => $st->fetchAll(PDO::FETCH_ASSOC),
+                'columns'     => ['Emp Code', 'Employee Name', 'Department', 'Designation', 'Records', 'Present', 'Half Day', 'Incomplete', 'Absent', 'Paid Leave', 'LWP', 'Other (Leave/Off/Hol)', 'Late', 'Early Exit', 'Regularized', 'Worked Mins'],
+                'keys'        => ['emp_code', 'full_name', 'department', 'designation', 'total_records', 'present_days', 'half_days', 'incomplete_days', 'absent_days', 'paid_leave_days', 'lwp_leave_days', 'other_days', 'late_count', 'early_exit_count', 'regularized_count', 'total_worked_minutes'],
+                'rows'        => $rows,
                 'total'       => $total,
                 'page'        => $page,
                 'total_pages' => $totalPages,
@@ -299,7 +395,7 @@ if (!function_exists('hrms_generate_report_data')) {
             $offset = ($page - 1) * $per_page;
             $limitSql = "LIMIT {$per_page} OFFSET {$offset}";
         }
-        $sql = "SELECT ar.attendance_date, e.employee_id AS emp_code, e.full_name, COALESCE(e.department,'') AS department,
+        $sql = "SELECT ar.employee_id AS emp_pk_id, ar.attendance_date, e.employee_id AS emp_code, e.full_name, COALESCE(e.department,'') AS department,
                        COALESCE(s.shift_code,'') AS shift_code, ar.check_in_at, ar.check_out_at,
                        ar.worked_minutes, ar.break_minutes, ar.late_minutes, ar.early_exit_minutes,
                        ar.attendance_status, ar.geofence_in_status, ar.geofence_out_status, ar.check_in_source, ar.is_auto_checked_out, ar.is_regularized
@@ -310,11 +406,64 @@ if (!function_exists('hrms_generate_report_data')) {
                 ORDER BY ar.attendance_date DESC, e.full_name ASC, ar.id DESC {$limitSql}";
         $st = $pdo->prepare($sql);
         $st->execute($qp['params']);
+        $rows = $st->fetchAll(PDO::FETCH_ASSOC);
+
+        if (!empty($rows)) {
+            $empIds = [];
+            $dates = [];
+            foreach ($rows as $row) {
+                $empIds[(int)$row['emp_pk_id']] = true;
+                $dates[(string)$row['attendance_date']] = true;
+            }
+            $empList = array_keys($empIds);
+            $dateList = array_keys($dates);
+            $phE = implode(',', array_fill(0, count($empList), '?'));
+            $phD = implode(',', array_fill(0, count($dateList), '?'));
+            $lvSt = $pdo->prepare(
+                "SELECT d.employee_id, d.leave_date, r.leave_type,
+                        SUM(CASE WHEN d.is_lwp = 0 THEN d.day_weight ELSE 0 END) AS paid_w,
+                        SUM(CASE WHEN d.is_lwp = 1 THEN d.day_weight ELSE 0 END) AS lwp_w
+                 FROM hrms_leave_request_days d
+                 INNER JOIN hrms_leave_requests r ON r.id = d.leave_request_id
+                 WHERE d.is_active = 1 AND r.status = 'approved'
+                   AND d.employee_id IN ({$phE}) AND d.leave_date IN ({$phD})
+                 GROUP BY d.employee_id, d.leave_date, r.leave_type"
+            );
+            $lvSt->execute(array_merge($empList, $dateList));
+            $lvMap = [];
+            foreach ($lvSt->fetchAll(PDO::FETCH_ASSOC) as $lr) {
+                $k = ((int)$lr['employee_id']) . '|' . (string)$lr['leave_date'];
+                if (!isset($lvMap[$k])) {
+                    $lvMap[$k] = ['paid' => 0.0, 'lwp' => 0.0, 'types' => []];
+                }
+                $lvMap[$k]['paid'] += (float)$lr['paid_w'];
+                $lvMap[$k]['lwp'] += (float)$lr['lwp_w'];
+                $lvMap[$k]['types'][(string)$lr['leave_type']] = true;
+            }
+            foreach ($rows as &$r) {
+                $k = ((int)$r['emp_pk_id']) . '|' . (string)$r['attendance_date'];
+                if (isset($lvMap[$k])) {
+                    $info = $lvMap[$k];
+                    $tStr = implode('+', array_keys($info['types']));
+                    if ($info['paid'] > 0 && $info['lwp'] > 0) {
+                        $r['leave_classification'] = sprintf('%s (%.2f Paid + %.2f LWP)', $tStr, $info['paid'], $info['lwp']);
+                    } elseif ($info['lwp'] > 0) {
+                        $r['leave_classification'] = sprintf('LWP (%.2fd)', $info['lwp']);
+                    } else {
+                        $r['leave_classification'] = sprintf('%s Paid (%.2fd)', $tStr, $info['paid']);
+                    }
+                } else {
+                    $r['leave_classification'] = '';
+                }
+            }
+            unset($r);
+        }
+
         return [
             'report_type' => $report_type,
-            'columns'     => ['Date', 'Emp Code', 'Employee Name', 'Department', 'Shift', 'Check In', 'Check Out', 'Worked Mins', 'Break Mins', 'Late Mins', 'Early Exit Mins', 'Status', 'In Validation', 'Out Validation', 'Source'],
-            'keys'        => ['attendance_date', 'emp_code', 'full_name', 'department', 'shift_code', 'check_in_at', 'check_out_at', 'worked_minutes', 'break_minutes', 'late_minutes', 'early_exit_minutes', 'attendance_status', 'geofence_in_status', 'geofence_out_status', 'check_in_source'],
-            'rows'        => $st->fetchAll(PDO::FETCH_ASSOC),
+            'columns'     => ['Date', 'Emp Code', 'Employee Name', 'Department', 'Shift', 'Check In', 'Check Out', 'Worked Mins', 'Break Mins', 'Late Mins', 'Early Exit Mins', 'Status', 'Leave / LWP', 'In Validation', 'Out Validation', 'Source'],
+            'keys'        => ['attendance_date', 'emp_code', 'full_name', 'department', 'shift_code', 'check_in_at', 'check_out_at', 'worked_minutes', 'break_minutes', 'late_minutes', 'early_exit_minutes', 'attendance_status', 'leave_classification', 'geofence_in_status', 'geofence_out_status', 'check_in_source'],
+            'rows'        => $rows,
             'total'       => $total,
             'page'        => $page,
             'total_pages' => $totalPages,

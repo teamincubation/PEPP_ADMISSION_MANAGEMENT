@@ -365,6 +365,270 @@ if (!function_exists('hrms_resolve_attendance_context')) {
     }
 }
 
+if (!function_exists('hrms_get_approved_leave_for_date')) {
+    /**
+     * Resolve active APPROVED leave day segments for `(employee_id, date)`.
+     * Strictly ignores `pending`, `returned`, `rejected`, `cancelled`, and `revoked` requests.
+     */
+    function hrms_get_approved_leave_for_date(PDO $pdo, int $employee_id, string $date): ?array {
+        if ($employee_id <= 0 || !hrms_schema_ready($pdo)) {
+            return null;
+        }
+        try {
+            $st = $pdo->prepare(
+                "SELECT d.leave_request_id, d.leave_date, d.day_portion, d.day_weight, d.is_lwp, r.leave_type
+                 FROM hrms_leave_request_days d
+                 INNER JOIN hrms_leave_requests r ON r.id = d.leave_request_id
+                 WHERE d.employee_id = ?
+                   AND d.leave_date = ?
+                   AND d.is_active = 1
+                   AND r.status = 'approved'
+                 ORDER BY d.id ASC"
+            );
+            $st->execute([$employee_id, $date]);
+            $rows = $st->fetchAll(PDO::FETCH_ASSOC);
+            if (empty($rows)) {
+                return null;
+            }
+            $paidUnits = 0;
+            $lwpUnits = 0;
+            $types = [];
+            $portions = [];
+            $reqIds = [];
+            foreach ($rows as $r) {
+                $u = (int)round(((float)$r['day_weight']) * 100);
+                if ((int)$r['is_lwp'] === 1) {
+                    $lwpUnits += $u;
+                } else {
+                    $paidUnits += $u;
+                }
+                $types[(string)$r['leave_type']] = true;
+                $portions[] = (string)$r['day_portion'];
+                $reqIds[(int)$r['leave_request_id']] = true;
+            }
+            $totalUnits = $paidUnits + $lwpUnits;
+            $typeLabel = implode('+', array_keys($types));
+            if ($paidUnits > 0 && $lwpUnits > 0) {
+                $classification = sprintf('%s (%.2f Paid + %.2f LWP)', $typeLabel, $paidUnits / 100, $lwpUnits / 100);
+            } elseif ($lwpUnits > 0) {
+                $classification = sprintf('LWP (%.2fd)', $lwpUnits / 100);
+            } else {
+                $classification = sprintf('%s Paid (%.2fd)', $typeLabel, $paidUnits / 100);
+            }
+            return [
+                'employee_id'    => $employee_id,
+                'leave_date'     => $date,
+                'total_units'    => $totalUnits,
+                'paid_units'     => $paidUnits,
+                'lwp_units'      => $lwpUnits,
+                'total_days'     => number_format($totalUnits / 100, 2, '.', ''),
+                'paid_days'      => number_format($paidUnits / 100, 2, '.', ''),
+                'lwp_days'       => number_format($lwpUnits / 100, 2, '.', ''),
+                'is_full_day'    => ($totalUnits >= 100),
+                'leave_types'    => array_keys($types),
+                'portions'       => array_values(array_unique($portions)),
+                'request_ids'    => array_keys($reqIds),
+                'classification' => $classification,
+            ];
+        } catch (Throwable $e) {
+            return null;
+        }
+    }
+}
+
+if (!function_exists('hrms_sync_approved_leave_to_attendance')) {
+    /**
+     * Reflect newly approved leave days cleanly into derived `hrms_attendance_records`.
+     * Caller holds active TX + Canonical Lock 1 (hrms_staff_profiles).
+     * Never modifies payroll-locked attendance and never overwrites recorded punches on full-day conflicts.
+     */
+    function hrms_sync_approved_leave_to_attendance(PDO $pdo, int $leave_request_id): void {
+        $reqSt = $pdo->prepare("SELECT id, employee_id, leave_type, status FROM hrms_leave_requests WHERE id = ? LIMIT 1");
+        $reqSt->execute([$leave_request_id]);
+        $req = $reqSt->fetch(PDO::FETCH_ASSOC);
+        if (!$req || (string)$req['status'] !== 'approved') {
+            return;
+        }
+        $empId = (int)$req['employee_id'];
+        $dSt = $pdo->prepare(
+            "SELECT DISTINCT leave_date FROM hrms_leave_request_days
+             WHERE leave_request_id = ? AND is_active = 1
+             ORDER BY leave_date ASC"
+        );
+        $dSt->execute([$leave_request_id]);
+        $dates = $dSt->fetchAll(PDO::FETCH_COLUMN) ?: [];
+        if (empty($dates)) {
+            return;
+        }
+
+        $policy = hrms_resolve_employee_policy($pdo, $empId);
+        $bizTz = (string)($policy['business_timezone'] ?? 'Asia/Kolkata');
+        $nowLocal = (new DateTimeImmutable('now', new DateTimeZone('UTC')))
+            ->setTimezone(hrms_safe_timezone($bizTz))->format('Y-m-d H:i:s');
+
+        foreach ($dates as $attDate) {
+            $attDate = (string)$attDate;
+            $agg = hrms_get_approved_leave_for_date($pdo, $empId, $attDate);
+            if (!$agg) {
+                continue;
+            }
+            $targetStatus = $agg['is_full_day'] ? 'on_leave' : 'half_leave';
+            $leaveTag = 'Approved Leave #' . implode(',#', $agg['request_ids']) . ': ' . $agg['classification'];
+
+            $lockSt = $pdo->prepare(
+                "SELECT * FROM hrms_attendance_records
+                 WHERE employee_id = ? AND attendance_date = ?
+                 ORDER BY id DESC LIMIT 1" . hrms_for_update_clause($pdo)
+            );
+            $lockSt->execute([$empId, $attDate]);
+            $existing = $lockSt->fetch(PDO::FETCH_ASSOC) ?: null;
+
+            if ($existing) {
+                if ((int)($existing['payroll_locked'] ?? 0) === 1) {
+                    throw new RuntimeException("Cannot sync approved leave to {$attDate}: attendance record is payroll-locked.", 409);
+                }
+                if ($agg['is_full_day'] && !empty($existing['check_in_at'])) {
+                    throw new RuntimeException("Cannot approve full-day leave on {$attDate}: recorded attendance punches exist.", 409);
+                }
+                if (!$agg['is_full_day'] && !empty($existing['check_in_at']) && !empty($existing['check_out_at']) && (string)$existing['attendance_status'] === 'present') {
+                    throw new RuntimeException("Cannot approve half-day leave on {$attDate}: full-day present attendance is already recorded.", 409);
+                }
+                $baseRem = trim((string)($existing['remarks'] ?? ''));
+                $newRem = ($baseRem !== '' && strpos($baseRem, 'Approved Leave #') === false)
+                    ? ($baseRem . ' | ' . $leaveTag)
+                    : $leaveTag;
+                $pdo->prepare(
+                    "UPDATE hrms_attendance_records
+                     SET attendance_status = ?, remarks = ?, updated_at = ?
+                     WHERE id = ?"
+                )->execute([$targetStatus, substr($newRem, 0, 1000), $nowLocal, (int)$existing['id']]);
+            } else {
+                $shift = hrms_resolve_applicable_shift($pdo, $empId, $attDate, $bizTz);
+                if (!$shift || empty($shift['id'])) {
+                    continue;
+                }
+                $hasPhase3 = hrms_phase3_schema_ready($pdo);
+                if ($hasPhase3) {
+                    $pdo->prepare(
+                        "INSERT INTO hrms_attendance_records (
+                            employee_id, attendance_date, business_timezone, shift_id, shift_assignment_id,
+                            scheduled_start_at, scheduled_end_at,
+                            worked_minutes, break_minutes, regular_minutes, approved_overtime_minutes,
+                            late_minutes, early_exit_minutes, attendance_status,
+                            is_late, is_early_exit, is_auto_checked_out, is_regularized,
+                            geofence_in_status, geofence_out_status, remarks, created_at, updated_at
+                         ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, ?, 0, 0, 0, 0, 'not_applicable', 'not_applicable', ?, ?, ?)"
+                    )->execute([
+                        $empId, $attDate, $bizTz, (int)$shift['id'], $shift['shift_assignment_id'] ?? null,
+                        $shift['scheduled_start_at'], $shift['scheduled_end_at'],
+                        $targetStatus, substr($leaveTag, 0, 1000), $nowLocal, $nowLocal,
+                    ]);
+                } else {
+                    $pdo->prepare(
+                        "INSERT INTO hrms_attendance_records (
+                            employee_id, attendance_date, shift_id,
+                            scheduled_start_at, scheduled_end_at,
+                            worked_minutes, regular_minutes, approved_overtime_minutes,
+                            late_minutes, early_exit_minutes, attendance_status,
+                            is_late, is_early_exit, is_auto_checked_out,
+                            geofence_in_status, geofence_out_status, remarks, created_at, updated_at
+                         ) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, 0, 0, 0, 'not_applicable', 'not_applicable', ?, ?, ?)"
+                    )->execute([
+                        $empId, $attDate, (int)$shift['id'],
+                        $shift['scheduled_start_at'], $shift['scheduled_end_at'],
+                        $targetStatus, substr($leaveTag, 0, 1000), $nowLocal, $nowLocal,
+                    ]);
+                }
+            }
+        }
+    }
+}
+
+if (!function_exists('hrms_revert_revoked_leave_attendance')) {
+    /**
+     * Reconcile derived attendance records cleanly when an approved leave is revoked.
+     * Preserves all recorded punches, regularization history, and payroll-locked rows.
+     */
+    function hrms_revert_revoked_leave_attendance(PDO $pdo, int $leave_request_id, array $revoked_dates, int $employee_id): void {
+        if (empty($revoked_dates) || $employee_id <= 0) {
+            return;
+        }
+        $dates = array_values(array_unique(array_map('strval', $revoked_dates)));
+        sort($dates);
+        $policy = hrms_resolve_employee_policy($pdo, $employee_id);
+        $bizTz = (string)($policy['business_timezone'] ?? 'Asia/Kolkata');
+        $nowLocal = (new DateTimeImmutable('now', new DateTimeZone('UTC')))
+            ->setTimezone(hrms_safe_timezone($bizTz))->format('Y-m-d H:i:s');
+        $hasPhase3 = hrms_phase3_schema_ready($pdo);
+
+        foreach ($dates as $attDate) {
+            $lockSt = $pdo->prepare(
+                "SELECT * FROM hrms_attendance_records
+                 WHERE employee_id = ? AND attendance_date = ?
+                 ORDER BY id DESC LIMIT 1" . hrms_for_update_clause($pdo)
+            );
+            $lockSt->execute([$employee_id, $attDate]);
+            $rec = $lockSt->fetch(PDO::FETCH_ASSOC) ?: null;
+            if (!$rec) {
+                continue;
+            }
+            if ((int)($rec['payroll_locked'] ?? 0) === 1) {
+                throw new RuntimeException("Cannot revert attendance for {$attDate}: record is payroll-locked.", 409);
+            }
+            $recId = (int)$rec['id'];
+
+            // Check if another active approved leave still covers this date (e.g., complementary half-day)
+            $remLeave = hrms_get_approved_leave_for_date($pdo, $employee_id, $attDate);
+            if ($remLeave !== null) {
+                $targetSt = $remLeave['is_full_day'] ? 'on_leave' : 'half_leave';
+                $tag = 'Approved Leave #' . implode(',#', $remLeave['request_ids']) . ': ' . $remLeave['classification'];
+                $pdo->prepare("UPDATE hrms_attendance_records SET attendance_status = ?, remarks = ?, updated_at = ? WHERE id = ?")
+                    ->execute([$targetSt, $tag, $nowLocal, $recId]);
+                continue;
+            }
+
+            if (empty($rec['check_in_at']) && in_array((string)$rec['attendance_status'], ['on_leave', 'half_leave'], true)) {
+                // Only remove pure leave-derived rows with zero child punch/event/regularization references
+                $refCount = 0;
+                $cP = $pdo->prepare("SELECT COUNT(*) FROM hrms_attendance_punches WHERE attendance_record_id = ?");
+                $cP->execute([$recId]);
+                $refCount += (int)$cP->fetchColumn();
+                $cR = $pdo->prepare("SELECT COUNT(*) FROM hrms_regularization_requests WHERE attendance_record_id = ?");
+                $cR->execute([$recId]);
+                $refCount += (int)$cR->fetchColumn();
+                if ($hasPhase3) {
+                    $cE = $pdo->prepare("SELECT COUNT(*) FROM hrms_attendance_events WHERE attendance_record_id = ?");
+                    $cE->execute([$recId]);
+                    $refCount += (int)$cE->fetchColumn();
+                }
+                if ($refCount === 0) {
+                    $pdo->prepare("DELETE FROM hrms_attendance_records WHERE id = ?")->execute([$recId]);
+                } else {
+                    $pdo->prepare("UPDATE hrms_attendance_records SET attendance_status = 'absent', remarks = ?, updated_at = ? WHERE id = ?")
+                        ->execute(["Leave #{$leave_request_id} revoked (historical attendance references preserved)", $nowLocal, $recId]);
+                }
+            } elseif (!empty($rec['check_in_at']) && in_array((string)$rec['attendance_status'], ['on_leave', 'half_leave'], true)) {
+                // Employee had actual punches (e.g. worked half day on half-leave); recompute status from punches cleanly
+                $shSt = $pdo->prepare("SELECT * FROM hrms_shifts WHERE id = ? LIMIT 1");
+                $shSt->execute([(int)$rec['shift_id']]);
+                $shift = $shSt->fetch(PDO::FETCH_ASSOC) ?: null;
+                $inUtc = !empty($rec['check_in_at_utc']) ? (string)$rec['check_in_at_utc'] : hrms_local_to_utc_str((string)$rec['check_in_at'], $bizTz);
+                $outUtc = !empty($rec['check_out_at_utc']) ? (string)$rec['check_out_at_utc'] : (!empty($rec['check_out_at']) ? hrms_local_to_utc_str((string)$rec['check_out_at'], $bizTz) : null);
+                $recomputed = hrms_determine_attendance_status(
+                    $inUtc,
+                    $outUtc,
+                    (int)$rec['worked_minutes'],
+                    (int)$rec['early_exit_minutes'],
+                    $policy,
+                    $shift
+                );
+                $pdo->prepare("UPDATE hrms_attendance_records SET attendance_status = ?, remarks = ?, updated_at = ? WHERE id = ?")
+                    ->execute([$recomputed, "Leave #{$leave_request_id} revoked; status recomputed from recorded punches", $nowLocal, $recId]);
+            }
+        }
+    }
+}
+
 if (!function_exists('hrms_is_holiday_for_employee')) {
     function hrms_is_holiday_for_employee(PDO $pdo, array $employee, string $attendance_date): ?array {
         $date = hrms_normalize_date($attendance_date, true, 'Date');
@@ -1229,6 +1493,10 @@ if (!function_exists('hrms_process_check_in')) {
                     }
                     throw new RuntimeException("You are already checked in for {$existing['attendance_date']} at {$existing['check_in_at']}.", 409);
                 }
+            }
+            $approvedLeaveToday = hrms_get_approved_leave_for_date($pdo, $empId, $attDate);
+            if ($approvedLeaveToday !== null && !empty($approvedLeaveToday['is_full_day'])) {
+                throw new RuntimeException("Cannot check in for {$attDate}: approved full-day leave ({$approvedLeaveToday['classification']}) is active.", 409);
             }
 
             // Server-side GPS + geofence + accuracy validation
@@ -2191,6 +2459,8 @@ if (!function_exists('hrms_get_staff_attendance_status')) {
         $geoCfg = hrms_resolve_applicable_geofence($pdo, $empId, $attDate, (string)($profile['attendance_mode'] ?? 'geofence_gps'));
         $holiday = hrms_is_holiday_for_employee($pdo, $profile, $attDate);
         $weeklyOff = hrms_is_weekly_off_for_employee($pdo, $profile, $attDate);
+        $approvedLeave = hrms_get_approved_leave_for_date($pdo, $empId, $attDate);
+        $isFullDayApprovedLeave = ($approvedLeave !== null && !empty($approvedLeave['is_full_day']));
 
         $state = 'not_checked_in';
         if ($safeRecord && !empty($safeRecord['check_out_at'])) {
@@ -2199,10 +2469,12 @@ if (!function_exists('hrms_get_staff_attendance_status')) {
             $state = 'auto_checked_out';
         } elseif ($safeRecord && !empty($safeRecord['check_in_at'])) {
             $state = 'checked_in';
+        } elseif ($isFullDayApprovedLeave || ($safeRecord && ($safeRecord['attendance_status'] ?? '') === 'on_leave')) {
+            $state = 'on_leave';
         }
 
         return [
-            'can_check_in' => empty($profile['overnight_closure_only']) && ($state === 'not_checked_in'),
+            'can_check_in' => empty($profile['overnight_closure_only']) && ($state === 'not_checked_in') && !$isFullDayApprovedLeave,
             'employee' => [
                 'id'              => $empId,
                 'employee_code'   => $profile['emp_code'],
@@ -2229,9 +2501,10 @@ if (!function_exists('hrms_get_staff_attendance_status')) {
                 'is_overnight'       => (int)($shift['is_overnight'] ?? 0),
             ] : null,
             'calendar_context' => [
-                'is_holiday'   => $holiday !== null,
-                'holiday_name' => $holiday ? $holiday['holiday_name'] : null,
-                'weekly_off'   => $weeklyOff,
+                'is_holiday'     => $holiday !== null,
+                'holiday_name'   => $holiday ? $holiday['holiday_name'] : null,
+                'weekly_off'     => $weeklyOff,
+                'approved_leave' => $approvedLeave,
             ],
             'geofence_summary' => [
                 'requires_gps'     => (bool)$geoCfg['required'],
@@ -2731,6 +3004,7 @@ if (!function_exists('hrms_get_admin_dashboard_summary')) {
         $eligible = $st->fetchAll(PDO::FETCH_ASSOC);
 
         $recMap = [];
+        $approvedLeaveEmpMap = [];
         $activeHolidays = [];
         $weeklyOffRulesByPattern = [];
         $defaultWeeklyPatternId = null;
@@ -2743,6 +3017,19 @@ if (!function_exists('hrms_get_admin_dashboard_summary')) {
                 if (!isset($recMap[$eid])) {
                     $recMap[$eid] = $r;
                 }
+            }
+
+            // Preload active APPROVED leave days only (pending/returned are strictly excluded)
+            $lvSt = $pdo->prepare(
+                "SELECT d.employee_id, SUM(d.day_weight) AS total_w
+                 FROM hrms_leave_request_days d
+                 INNER JOIN hrms_leave_requests r ON r.id = d.leave_request_id
+                 WHERE d.leave_date = ? AND d.is_active = 1 AND r.status = 'approved'
+                 GROUP BY d.employee_id"
+            );
+            $lvSt->execute([$date]);
+            foreach ($lvSt->fetchAll(PDO::FETCH_ASSOC) as $lr) {
+                $approvedLeaveEmpMap[(int)$lr['employee_id']] = (float)$lr['total_w'];
             }
 
             $hSt = $pdo->prepare("SELECT * FROM hrms_holidays WHERE holiday_date = ? AND status = 'active' ORDER BY id ASC");
@@ -2777,6 +3064,7 @@ if (!function_exists('hrms_get_admin_dashboard_summary')) {
             'on_leave'                => 0,
             'present_total'           => 0,
             'pending_regularizations' => 0,
+            'pending_leaves'          => 0,
         ];
 
         foreach ($eligible as $staff) {
@@ -2849,6 +3137,8 @@ if (!function_exists('hrms_get_admin_dashboard_summary')) {
                 $wkRules = $patId ? ($weeklyOffRulesByPattern[$patId] ?? []) : [];
                 if (!empty($wkRules) && hrms_is_weekly_off_date($wkRules, $date) === 'full') {
                     $counts['weekly_off']++;
+                } elseif (isset($approvedLeaveEmpMap[$eid]) && $approvedLeaveEmpMap[$eid] > 0) {
+                    $counts['on_leave']++;
                 } else {
                     $counts['absent_today']++;
                 }
@@ -2864,9 +3154,21 @@ if (!function_exists('hrms_get_admin_dashboard_summary')) {
             );
             $pendingSt->execute([$department]);
             $counts['pending_regularizations'] = (int)$pendingSt->fetchColumn();
+
+            $pendingLvSt = $pdo->prepare(
+                "SELECT COUNT(*)
+                 FROM hrms_leave_requests lr
+                 INNER JOIN employees e ON e.id = lr.employee_id
+                 WHERE lr.status = 'pending' AND e.department = ?"
+            );
+            $pendingLvSt->execute([$department]);
+            $counts['pending_leaves'] = (int)$pendingLvSt->fetchColumn();
         } else {
             $pendingSt = $pdo->query("SELECT COUNT(*) FROM hrms_regularization_requests WHERE status = 'pending'");
             $counts['pending_regularizations'] = $pendingSt ? (int)$pendingSt->fetchColumn() : 0;
+
+            $pendingLvSt = $pdo->query("SELECT COUNT(*) FROM hrms_leave_requests WHERE status = 'pending'");
+            $counts['pending_leaves'] = $pendingLvSt ? (int)$pendingLvSt->fetchColumn() : 0;
         }
 
         return $counts;
@@ -2970,9 +3272,62 @@ if (!function_exists('hrms_list_admin_attendance_register')) {
                 LIMIT {$per_page} OFFSET {$offset}";
         $st = $pdo->prepare($sql);
         $st->execute($p);
+        $rows = $st->fetchAll(PDO::FETCH_ASSOC);
+
+        // Batch-enrich register rows with approved Paid vs LWP classification (zero N+1)
+        if (!empty($rows)) {
+            $empDatePairs = [];
+            $empIds = [];
+            $dates = [];
+            foreach ($rows as $row) {
+                $empIds[(int)$row['employee_id']] = true;
+                $dates[(string)$row['attendance_date']] = true;
+            }
+            $empList = array_keys($empIds);
+            $dateList = array_keys($dates);
+            $phE = implode(',', array_fill(0, count($empList), '?'));
+            $phD = implode(',', array_fill(0, count($dateList), '?'));
+            $lvSt = $pdo->prepare(
+                "SELECT d.employee_id, d.leave_date, r.leave_type,
+                        SUM(CASE WHEN d.is_lwp = 0 THEN d.day_weight ELSE 0 END) AS paid_w,
+                        SUM(CASE WHEN d.is_lwp = 1 THEN d.day_weight ELSE 0 END) AS lwp_w
+                 FROM hrms_leave_request_days d
+                 INNER JOIN hrms_leave_requests r ON r.id = d.leave_request_id
+                 WHERE d.is_active = 1
+                   AND r.status = 'approved'
+                   AND d.employee_id IN ({$phE})
+                   AND d.leave_date IN ({$phD})
+                 GROUP BY d.employee_id, d.leave_date, r.leave_type"
+            );
+            $lvSt->execute(array_merge($empList, $dateList));
+            foreach ($lvSt->fetchAll(PDO::FETCH_ASSOC) as $lr) {
+                $k = ((int)$lr['employee_id']) . '|' . (string)$lr['leave_date'];
+                if (!isset($empDatePairs[$k])) {
+                    $empDatePairs[$k] = ['paid_days' => 0.0, 'lwp_days' => 0.0, 'types' => []];
+                }
+                $empDatePairs[$k]['paid_days'] += (float)$lr['paid_w'];
+                $empDatePairs[$k]['lwp_days'] += (float)$lr['lwp_w'];
+                $empDatePairs[$k]['types'][(string)$lr['leave_type']] = true;
+            }
+            foreach ($rows as &$row) {
+                $k = ((int)$row['employee_id']) . '|' . (string)$row['attendance_date'];
+                if (isset($empDatePairs[$k])) {
+                    $info = $empDatePairs[$k];
+                    $tStr = implode('+', array_keys($info['types']));
+                    $row['approved_leave_paid_days'] = number_format($info['paid_days'], 2, '.', '');
+                    $row['approved_leave_lwp_days']  = number_format($info['lwp_days'], 2, '.', '');
+                    $row['approved_leave_type']      = $tStr;
+                } else {
+                    $row['approved_leave_paid_days'] = '0.00';
+                    $row['approved_leave_lwp_days']  = '0.00';
+                    $row['approved_leave_type']      = '';
+                }
+            }
+            unset($row);
+        }
 
         return [
-            'rows'        => $st->fetchAll(PDO::FETCH_ASSOC),
+            'rows'        => $rows,
             'total'       => $total,
             'page'        => $page,
             'per_page'    => $per_page,

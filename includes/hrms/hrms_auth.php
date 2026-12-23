@@ -389,7 +389,14 @@ if (!function_exists('hrms_nav_item_is_implemented')) {
             return false;
         }
         $target = dirname(__DIR__, 2) . DIRECTORY_SEPARATOR . $flat[$key]['file'];
-        return is_file($target);
+        if (!is_file($target)) {
+            return false;
+        }
+        // Wave 2A Leave routes activate only when Migration #72 schema is installed
+        if (in_array($key, ['my-leaves', 'hrms-leaves'], true)) {
+            return hrms_wave2a_schema_ready($GLOBALS['pdo'] ?? null);
+        }
+        return true;
     }
 }
 
@@ -531,6 +538,31 @@ if (!function_exists('hrms_table_has_column')) {
     }
 }
 
+if (!function_exists('hrms_wave2a_schema_ready')) {
+    /**
+     * Check whether Migration #72 Wave 2A Leave Management extensions exist (memoized per PDO).
+     */
+    function hrms_wave2a_schema_ready(?PDO $pdo): bool {
+        if (!$pdo instanceof PDO || !hrms_schema_ready($pdo)) {
+            return false;
+        }
+        $oid = spl_object_id($pdo);
+        if (isset($GLOBALS['_hrms_wave2a_schema_ready_cache'][$oid])) {
+            return (bool)$GLOBALS['_hrms_wave2a_schema_ready_cache'][$oid];
+        }
+        $requiredCols = ['returned_by_admin_id', 'revoked_by_admin_id', 'lwp_consent_given', 'idempotency_key'];
+        $ok = true;
+        foreach ($requiredCols as $col) {
+            if (!hrms_table_has_column($pdo, 'hrms_leave_requests', $col)) {
+                $ok = false;
+                break;
+            }
+        }
+        $GLOBALS['_hrms_wave2a_schema_ready_cache'][$oid] = $ok;
+        return $ok;
+    }
+}
+
 if (!function_exists('hrms_clear_permission_cache')) {
     function hrms_clear_permission_cache(?int $admin_id = null): void {
         if ($admin_id === null) {
@@ -538,6 +570,7 @@ if (!function_exists('hrms_clear_permission_cache')) {
             $GLOBALS['_hrms_staff_profile_cache'] = [];
             $GLOBALS['_hrms_schema_ready_cache'] = [];
             $GLOBALS['_hrms_phase3_schema_ready_cache'] = [];
+            $GLOBALS['_hrms_wave2a_schema_ready_cache'] = [];
             $GLOBALS['_hrms_col_cache'] = [];
             $GLOBALS['_hrms_admin_row_cache'] = [];
         } else {
@@ -1032,6 +1065,7 @@ if (!function_exists('hrms_self_service_route_allowlist')) {
             'api/v1/hrms/regularization.php',
             'api/v1/hrms/notifications.php',
             'api/v1/hrms/my-leaves.php',
+            'api/v1/hrms/leave-attachment.php',
             'api/v1/hrms/my-overtime.php',
             'api/v1/hrms/my-regularization.php',
             'api/v1/hrms/my-payslips.php',
@@ -1281,9 +1315,11 @@ if (!function_exists('hrms_attendance_route_permission_map')) {
         return [
             'hrms-attendance-register.php'       => ['can_manage_attendance'],
             'hrms-regularization-approvals.php'  => ['can_regularize_attendance', 'can_manage_attendance'],
+            'hrms-leave-management.php'          => ['can_approve_leave', 'can_manage_attendance_settings'],
             'my-hrms-notifications.php'          => $allPerms,
             'api/v1/hrms/admin-attendance.php'   => ['can_manage_attendance'],
             'api/v1/hrms/regularization.php'     => ['can_regularize_attendance', 'can_manage_attendance'],
+            'api/v1/hrms/admin-leaves.php'       => ['can_approve_leave', 'can_manage_attendance_settings'],
             'api/v1/hrms/notifications.php'      => $allPerms,
         ];
     }
@@ -1294,6 +1330,7 @@ if (!function_exists('hrms_attendance_view_route_permission_map')) {
         return [
             'hrms-dashboard.php'                => ['can_view_attendance', 'can_manage_attendance'],
             'hrms-attendance-register.php'      => ['can_view_attendance', 'can_manage_attendance'],
+            'hrms-leave-management.php'         => ['can_approve_leave', 'can_view_attendance'],
             'hrms-regularization-approvals.php' => ['can_regularize_attendance', 'can_manage_attendance'],
             'hrms-reports.php'                  => ['can_export_attendance', 'can_view_attendance'],
             'hrms-audit-logs.php'               => ['can_manage_attendance_settings', 'can_manage_attendance'],
@@ -1316,7 +1353,7 @@ if (!function_exists('hrms_is_authorized_attendance_view_route')) {
 if (!function_exists('hrms_is_authorized_attendance_export_route')) {
     function hrms_is_authorized_attendance_export_route(?PDO $pdo = null): bool {
         $relScript = hrms_get_validated_request_script();
-        if (!in_array($relScript, ['hrms-reports.php', 'hrms-attendance-register.php'], true)) {
+        if (!in_array($relScript, ['hrms-reports.php', 'hrms-attendance-register.php', 'hrms-leave-management.php'], true)) {
             return false;
         }
         $pdo = $pdo ?? ($GLOBALS['pdo'] ?? null);
@@ -1394,34 +1431,42 @@ if (!function_exists('hrms_is_authorized_attendance_edit_route')) {
 
 if (!function_exists('hrms_is_authorized_attendance_reject_action')) {
     /**
-     * Authorize regularization reject/cancel actions strictly on canonical regularization routes.
+     * Authorize regularization and leave reject/return/revoke/cancel actions strictly on canonical HRMS routes.
      */
     function hrms_is_authorized_attendance_reject_action(string $action, ?PDO $pdo = null): bool {
         $relScript = hrms_get_validated_request_script();
-        if (!in_array($relScript, ['hrms-regularization-approvals.php', 'api/v1/hrms/regularization.php'], true)) {
-            return false;
-        }
         $act = strtolower(trim($action));
-        if (!in_array($act, ['reject', 'reject_regularization', 'cancel', 'cancel_regularization'], true)) {
+        $pdo = $pdo ?? ($GLOBALS['pdo'] ?? null);
+        if (!hrms_is_current_admin_active($pdo)) {
             return false;
         }
-        $pdo = $pdo ?? ($GLOBALS['pdo'] ?? null);
-        return hrms_is_current_admin_active($pdo)
-            && can_hrms_any(['can_regularize_attendance', 'can_manage_attendance'], $pdo);
+        if (in_array($relScript, ['hrms-regularization-approvals.php', 'api/v1/hrms/regularization.php'], true)) {
+            if (!in_array($act, ['reject', 'reject_regularization', 'cancel', 'cancel_regularization'], true)) {
+                return false;
+            }
+            return can_hrms_any(['can_regularize_attendance', 'can_manage_attendance'], $pdo);
+        }
+        if (in_array($relScript, ['hrms-leave-management.php', 'api/v1/hrms/admin-leaves.php'], true)) {
+            if (!in_array($act, ['reject', 'return_for_correction', 'revoke_approved', 'cancel'], true)) {
+                return false;
+            }
+            return can_hrms('can_approve_leave', $pdo);
+        }
+        return false;
     }
 }
 
 if (!function_exists('hrms_is_authorized_attendance_export_action')) {
     /**
-     * Authorize CSV attendance report exports via `can_export_attendance` permission on canonical report routes.
+     * Authorize CSV attendance & leave report exports via `can_export_attendance` permission on canonical routes.
      */
     function hrms_is_authorized_attendance_export_action(string $action, ?PDO $pdo = null): bool {
         $relScript = hrms_get_validated_request_script();
-        if (!in_array($relScript, ['hrms-reports.php', 'hrms-attendance-register.php'], true)) {
+        if (!in_array($relScript, ['hrms-reports.php', 'hrms-attendance-register.php', 'hrms-leave-management.php'], true)) {
             return false;
         }
         $act = strtolower(trim($action));
-        if (!in_array($act, ['export_csv', 'export_attendance', 'export_report', 'download_csv'], true)) {
+        if (!in_array($act, ['export_csv', 'export_attendance', 'export_report', 'download_csv', 'export_leaves_csv'], true)) {
             return false;
         }
         $pdo = $pdo ?? ($GLOBALS['pdo'] ?? null);
@@ -1702,6 +1747,7 @@ if (!function_exists('hrms_first_accessible_url')) {
             'my-attendance'         => 'my-attendance.php',
             'hrms-dashboard'        => 'hrms-dashboard.php',
             'hrms-register'         => 'hrms-attendance-register.php',
+            'hrms-leaves'           => 'hrms-leave-management.php',
             'hrms-regularization'   => 'hrms-regularization-approvals.php',
             'hrms-reports'          => 'hrms-reports.php',
             'hrms-audit'            => 'hrms-audit-logs.php',
@@ -1713,10 +1759,14 @@ if (!function_exists('hrms_first_accessible_url')) {
             'hrms-policies'         => 'hrms-policies.php',
             'hrms-leave-policies'   => 'hrms-leave-policies.php',
             'my-attendance-history' => 'my-attendance-history.php',
+            'my-leaves'             => 'my-leaves.php',
             'my-regularization'     => 'my-regularization.php',
             'my-hrms-notifications' => 'my-hrms-notifications.php',
         ];
         foreach ($hrmsUrls as $hrmsKey => $hrmsUrl) {
+            if (!hrms_nav_item_is_implemented($hrmsKey)) {
+                continue;
+            }
             if (hrms_can_access_nav_key($hrmsKey, $pdo) === true) {
                 return $hrmsUrl;
             }
