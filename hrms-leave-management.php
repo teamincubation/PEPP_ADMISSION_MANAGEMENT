@@ -164,6 +164,9 @@ hrms_render_flash_banner('hrms_lv', $inlineError);
 .hlm-kpi-lbl{font-size:.76rem;color:var(--muted-foreground);font-weight:600;text-transform:uppercase;letter-spacing:.03em;}
 .hlm-kpi-val{font-size:1.65rem;font-weight:800;color:var(--foreground);margin-top:4px;font-variant-numeric:tabular-nums;}
 .hlm-bal-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:14px;}
+.hlm-doc-link{display:inline-flex;align-items:center;gap:5px;max-width:190px;padding:2px 8px;font-size:.72rem;overflow:hidden;}
+.hlm-doc-link span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.hlm-actions-cell{display:inline-flex;flex-wrap:wrap;gap:4px;justify-content:flex-end;max-width:210px;}
 @media (max-width:1024px){.hlm-kpis{grid-template-columns:repeat(2,minmax(0,1fr));}.hlm-bal-grid{grid-template-columns:repeat(2,minmax(0,1fr));}}
 @media (max-width:768px){.hlm-kpis,.hlm-bal-grid{grid-template-columns:1fr;}}
 </style>
@@ -301,12 +304,12 @@ hrms_render_flash_banner('hrms_lv', $inlineError);
                             <?php if ((int)$row['lwp_consent_given'] === 1): ?><span class="badge amber" style="font-size:.65rem;">Consented</span><?php endif; ?>
                         </div>
                     </td>
-                    <td style="font-size:.78rem;max-width:240px;">
+                    <td style="font-size:.78rem;max-width:220px;overflow-wrap:anywhere;">
                         <div><?php echo hrms_e($row['reason']); ?></div>
                         <?php if ((int)$row['has_document'] === 1): ?>
                             <div style="margin-top:4px;">
-                                <a href="api/v1/hrms/leave-attachment.php?request_id=<?php echo (int)$row['id']; ?>" data-allow-always="1" class="btn btn-sm btn-outline" style="padding:2px 8px;font-size:.72rem;">
-                                    <i class="fas fa-paperclip"></i> <?php echo hrms_e($row['document_original_name'] ?: 'Document'); ?>
+                                <a href="api/v1/hrms/leave-attachment.php?request_id=<?php echo (int)$row['id']; ?>" data-allow-always="1" class="btn btn-sm btn-outline hlm-doc-link" title="<?php echo hrms_e($row['document_original_name'] ?: 'Document'); ?>">
+                                    <i class="fas fa-paperclip"></i> <span><?php echo hrms_e($row['document_original_name'] ?: 'Document'); ?></span>
                                 </a>
                             </div>
                         <?php endif; ?>
@@ -322,7 +325,7 @@ hrms_render_flash_banner('hrms_lv', $inlineError);
                             <div style="font-size:.71rem;color:var(--muted-foreground);">Revoked by <?php echo hrms_e($row['revoked_by_username']); ?></div>
                         <?php endif; ?>
                     </td>
-                    <td style="text-align:right;white-space:nowrap;">
+                    <td style="text-align:right;"><div class="hlm-actions-cell">
                         <button type="button" data-allow-always="1" class="btn btn-sm btn-outline hlm-detail-btn" data-id="<?php echo (int)$row['id']; ?>">Details</button>
                         <?php if ($canApprove): ?>
                             <?php if ($isSelfReq): ?>
@@ -337,7 +340,7 @@ hrms_render_flash_banner('hrms_lv', $inlineError);
                                 <button type="button" class="btn btn-sm btn-outline hlm-action-btn" data-payload="<?php echo hrms_json_attr(['id'=>(int)$row['id'],'emp'=>$row['full_name'],'dates'=>$row['start_date'].'..'.$row['end_date'],'lt'=>$row['leave_type'],'days'=>$row['total_days'],'action'=>'revoke_approved']); ?>">Revoke</button>
                             <?php endif; ?>
                         <?php endif; ?>
-                    </td>
+                    </div></td>
                 </tr>
             <?php endforeach; endif; ?>
             </tbody>
@@ -591,6 +594,21 @@ document.addEventListener('click', async function (e) {
                 p.textContent = txt;
                 body.appendChild(p);
             });
+
+            if (d.has_document == 1) {
+                const dw = document.createElement('div');
+                dw.style.margin = '8px 0';
+                const a = document.createElement('a');
+                a.href = 'api/v1/hrms/leave-attachment.php?request_id=' + encodeURIComponent(d.id);
+                a.setAttribute('data-allow-always', '1');
+                a.className = 'btn btn-sm btn-outline';
+                a.innerHTML = '<i class="fas fa-paperclip"></i> ';
+                const sp = document.createElement('span');
+                sp.textContent = d.document_original_name || 'Download Supporting Document';
+                a.appendChild(sp);
+                dw.appendChild(a);
+                body.appendChild(dw);
+            }
 
             if (d.days && d.days.length) {
                 const h = document.createElement('div');

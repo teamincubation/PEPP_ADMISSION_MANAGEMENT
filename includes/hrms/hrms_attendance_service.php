@@ -1550,6 +1550,8 @@ if (!function_exists('hrms_process_check_in')) {
                 ? json_encode($geoRes['anomaly_flags'], JSON_UNESCAPED_UNICODE)
                 : null;
 
+            $checkInStatus = ($approvedLeaveToday !== null && empty($approvedLeaveToday['is_full_day'])) ? 'half_leave' : 'incomplete';
+
             if ($existing) {
                 $recId = (int)$existing['id'];
                 $pdo->prepare(
@@ -1562,7 +1564,7 @@ if (!function_exists('hrms_process_check_in')) {
                         check_in_source = 'web_gps',
                         check_in_latitude = ?, check_in_longitude = ?, check_in_accuracy = ?, check_in_geofence_id = ?,
                         late_minutes = ?, is_late = ?,
-                        attendance_status = 'incomplete',
+                        attendance_status = ?,
                         geofence_in_status = ?,
                         anomaly_flags_json = ?,
                         updated_at = ?
@@ -1581,6 +1583,7 @@ if (!function_exists('hrms_process_check_in')) {
                     $geoRes['geofence_id'],
                     $lateMinutes,
                     $isLate,
+                    $checkInStatus,
                     $geoRes['record_geo_status'],
                     $flagsJson,
                     $nowLocalStr,
@@ -1596,7 +1599,7 @@ if (!function_exists('hrms_process_check_in')) {
                         late_minutes, early_exit_minutes, attendance_status,
                         is_late, is_early_exit, is_auto_checked_out, is_regularized,
                         geofence_in_status, geofence_out_status, anomaly_flags_json, created_at, updated_at
-                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'web_gps', ?, ?, ?, ?, 0, 0, 0, 0, ?, 0, 'incomplete', ?, 0, 0, 0, ?, 'not_applicable', ?, ?, ?)"
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'web_gps', ?, ?, ?, ?, 0, 0, 0, 0, ?, 0, ?, ?, 0, 0, 0, ?, 'not_applicable', ?, ?, ?)"
                 )->execute([
                     $empId,
                     $attDate,
@@ -1612,6 +1615,7 @@ if (!function_exists('hrms_process_check_in')) {
                     $geoRes['accuracy'],
                     $geoRes['geofence_id'],
                     $lateMinutes,
+                    $checkInStatus,
                     $isLate,
                     $geoRes['record_geo_status'],
                     $flagsJson,
@@ -1925,6 +1929,10 @@ if (!function_exists('hrms_process_check_out')) {
                     $recTz
                 );
                 $status = hrms_determine_attendance_status($checkInUtcStr, $nowUtcStr, $workedMinutes, $earlyExitMinutes, $policy, $shift);
+            }
+            $approvedLeaveOut = hrms_get_approved_leave_for_date($pdo, $empId, $attDate);
+            if ($approvedLeaveOut !== null) {
+                $status = !empty($approvedLeaveOut['is_full_day']) ? 'on_leave' : 'half_leave';
             }
             $isEarlyExit = $earlyExitMinutes > 0 ? 1 : 0;
 
@@ -3595,6 +3603,13 @@ if (!function_exists('hrms_run_auto_checkout_batch')) {
                         } else {
                             $newStatus = 'incomplete';
                         }
+                    }
+                }
+
+                if (!$isIneligible) {
+                    $approvedLeaveAuto = hrms_get_approved_leave_for_date($pdo, $empId, $attDate);
+                    if ($approvedLeaveAuto !== null) {
+                        $newStatus = !empty($approvedLeaveAuto['is_full_day']) ? 'on_leave' : 'half_leave';
                     }
                 }
 

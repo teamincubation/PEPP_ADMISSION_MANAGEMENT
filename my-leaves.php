@@ -91,6 +91,10 @@ include 'includes/admin_nav.php';
 .mylv-bal-meta strong{color:var(--foreground);font-weight:600;}
 .mylv-ret-pill{display:inline-flex;align-items:center;gap:5px;font-size:.72rem;font-weight:600;padding:3px 8px;border-radius:999px;background:var(--accent-soft);color:var(--accent-dark);border:1px solid var(--border);}
 .mylv-form-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;}
+.mylv-modal-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;}
+.mylv-doc-link{display:inline-flex;align-items:center;gap:5px;max-width:190px;padding:2px 8px;font-size:.72rem;overflow:hidden;}
+.mylv-doc-link span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.mylv-actions-cell{display:inline-flex;flex-wrap:wrap;gap:4px;justify-content:flex-end;}
 .mylv-preview-box{background:var(--muted);border:1px solid var(--border);border-radius:12px;padding:12px 14px;margin-top:12px;font-size:.84rem;}
 .mylv-consent-box{background:rgba(245,158,11,.10);border:1px solid rgba(245,158,11,.45);border-radius:12px;padding:12px 14px;margin-top:12px;font-size:.84rem;}
 .mylv-tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;}
@@ -102,7 +106,7 @@ include 'includes/admin_nav.php';
   .mylv-span-4{grid-column:span 2;}
 }
 @media (max-width:768px){
-  .mylv-cards,.mylv-form-grid{grid-template-columns:1fr;}
+  .mylv-cards,.mylv-form-grid,.mylv-modal-grid{grid-template-columns:1fr;}
   .mylv-span-2,.mylv-span-4{grid-column:span 1;}
 }
 </style>
@@ -336,8 +340,8 @@ include 'includes/admin_nav.php';
                             <div><?php echo hrms_e($row['reason']); ?></div>
                             <?php if ((int)$row['has_document'] === 1): ?>
                                 <div style="margin-top:4px;">
-                                    <a href="api/v1/hrms/leave-attachment.php?request_id=<?php echo (int)$row['id']; ?>" data-allow-always="1" class="btn btn-sm btn-outline" style="padding:2px 8px;font-size:.72rem;">
-                                        <i class="fas fa-paperclip"></i> <?php echo hrms_e($row['document_original_name'] ?: 'Document'); ?>
+                                    <a href="api/v1/hrms/leave-attachment.php?request_id=<?php echo (int)$row['id']; ?>" data-allow-always="1" class="btn btn-sm btn-outline mylv-doc-link" title="<?php echo hrms_e($row['document_original_name'] ?: 'Document'); ?>">
+                                        <i class="fas fa-paperclip"></i> <span><?php echo hrms_e($row['document_original_name'] ?: 'Document'); ?></span>
                                     </a>
                                 </div>
                             <?php endif; ?>
@@ -352,7 +356,7 @@ include 'includes/admin_nav.php';
                                 <div style="margin-top:4px;font-size:.75rem;color:var(--muted-foreground);"><?php echo hrms_e($row['reviewer_remarks']); ?></div>
                             <?php endif; ?>
                         </td>
-                        <td style="text-align:right;white-space:nowrap;">
+                        <td style="text-align:right;"><div class="mylv-actions-cell">
                             <button type="button" data-allow-always="1" class="btn btn-sm btn-outline mylv-detail-btn" data-id="<?php echo (int)$row['id']; ?>">Details</button>
                             <?php if ($row['status'] === 'returned'): ?>
                                 <button type="button" data-allow-always="1" class="btn btn-sm btn-primary mylv-resubmit-btn" data-payload="<?php echo hrms_json_attr([
@@ -370,7 +374,7 @@ include 'includes/admin_nav.php';
                             <?php if (in_array($row['status'], ['pending', 'returned'], true)): ?>
                                 <button type="button" data-allow-always="1" class="btn btn-sm btn-outline mylv-cancel-btn" data-id="<?php echo (int)$row['id']; ?>">Cancel</button>
                             <?php endif; ?>
-                        </td>
+                        </div></td>
                     </tr>
                 <?php endforeach; endif; ?>
                 </tbody>
@@ -455,8 +459,9 @@ include 'includes/admin_nav.php';
         <form id="mylv-resubmit-form" enctype="multipart/form-data" novalidate>
             <input type="hidden" id="resub-id" name="request_id" value="0">
             <div class="modal-body" style="max-height:72vh;overflow-y:auto;">
+                <div id="resub-alert-box"></div>
                 <div id="resub-return-note" class="alert alert-info" style="margin-bottom:12px;"></div>
-                <div class="mylv-form-grid" style="grid-template-columns:repeat(2,minmax(0,1fr));">
+                <div class="mylv-modal-grid">
                     <div class="field">
                         <label for="resub-type">Leave Type</label>
                         <select id="resub-type" name="leave_type">
@@ -737,9 +742,13 @@ if (resubForm) {
             await fetchLeavePreview('resubmit');
         }
         if (lastResubPreview && lastResubPreview.requires_lwp_consent && !document.getElementById('resub-lwp-consent').checked) {
+            const rb = document.getElementById('resub-alert-box');
+            if (rb) { rb.innerHTML = ''; const d = document.createElement('div'); d.className = 'alert alert-warn'; d.style.marginBottom = '10px'; d.textContent = 'Please confirm the explicit LWP consent checkbox before resubmitting.'; rb.appendChild(d); }
             mylvShowAlert('warn', 'Please confirm the explicit LWP consent checkbox before resubmitting.');
             return;
         }
+        const rbClear = document.getElementById('resub-alert-box');
+        if (rbClear) rbClear.innerHTML = '';
         const fd = new FormData(resubForm);
         fd.set('action', 'resubmit');
         fd.set('csrf_token', MYLV_CSRF);
@@ -758,7 +767,10 @@ if (resubForm) {
             const json = await resp.json();
             if (!resp.ok || !json.success) {
                 if (resp.status === 409) await fetchLeavePreview('resubmit');
-                mylvShowAlert('err', json.message || 'Unable to resubmit leave request.');
+                const errMsg = json.message || 'Unable to resubmit leave request.';
+                const rb = document.getElementById('resub-alert-box');
+                if (rb) { rb.innerHTML = ''; const d = document.createElement('div'); d.className = 'alert alert-error'; d.style.marginBottom = '10px'; d.textContent = errMsg; rb.appendChild(d); }
+                mylvShowAlert('err', errMsg);
                 btn.disabled = false;
                 return;
             }
@@ -806,6 +818,21 @@ document.addEventListener('click', async function (e) {
                 p.textContent = txt;
                 body.appendChild(p);
             });
+
+            if (d.has_document == 1) {
+                const dw = document.createElement('div');
+                dw.style.margin = '8px 0';
+                const a = document.createElement('a');
+                a.href = 'api/v1/hrms/leave-attachment.php?request_id=' + encodeURIComponent(d.id);
+                a.setAttribute('data-allow-always', '1');
+                a.className = 'btn btn-sm btn-outline';
+                a.innerHTML = '<i class="fas fa-paperclip"></i> ';
+                const sp = document.createElement('span');
+                sp.textContent = d.document_original_name || 'Download Supporting Document';
+                a.appendChild(sp);
+                dw.appendChild(a);
+                body.appendChild(dw);
+            }
 
             if (d.days && d.days.length) {
                 const h = document.createElement('div');
